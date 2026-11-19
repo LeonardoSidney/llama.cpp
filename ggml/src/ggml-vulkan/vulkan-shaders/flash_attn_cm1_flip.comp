@@ -18,6 +18,9 @@
 
 #include "types.glsl"
 #include "flash_attn_base.glsl"
+#if !defined(BFLOAT16)
+#include "flash_attn_dequant.glsl"
+#endif
 
 layout (binding = 0) readonly buffer QV4 {vec4 data_qv4[];};
 layout (binding = 1) readonly buffer KU {uvec4 data_ku[];};
@@ -30,7 +33,8 @@ const uint32_t D_pad = HSK_pad > HSV_pad ? HSK_pad : HSV_pad;
 
 // Flipped coopmat1 FA: each subgroup owns 16 Q rows and the full head dim. K/V tiles are either
 // staged once per workgroup in LDS or, with FLIP_DIRECT, loaded by each subgroup from global memory.
-// Requires gqa_ratio == 1, aligned KV, f16/bf16 K/V, HSK/HSV multiples of 16, Br == row_split * 16.
+// Requires gqa_ratio == 1, aligned KV, f16/bf16 or legacy quant K/V (quants are staged, never FLIP_DIRECT),
+// HSK/HSV multiples of 16, Br == row_split * 16.
 
 const uint32_t FL_LPR = SubGroupSize / 16;
 const uint32_t FL_CPL = Bc / FL_LPR;
@@ -128,6 +132,40 @@ uint32_t fl_next_tile(uint32_t j) {
     return j;
 }
 
+#if !defined(BFLOAT16)
+layout (binding = 2) readonly buffer V_PACKED_Q5_1_P32 { block_q5_1_packed32 data[]; } v_packed_q5_1_p32;
+
+uvec4 fl_q5_1_to_f16x8(const f16vec2 dm, const uint32_t qh, const uint32_t q0, const uint32_t q1, const uint32_t iqs) {
+    const uint32_t shift = (iqs & 16) >> 2;
+    const uint32_t hb = qh >> iqs;
+    const uint32_t b0 = ((q0 >> shift) & 0x0F0F0F0Fu) | (((( hb       & 0xFu) * 0x00204081u) & 0x01010101u) << 4);
+    const uint32_t b1 = ((q1 >> shift) & 0x0F0F0F0Fu) | (((((hb >> 4) & 0xFu) * 0x00204081u) & 0x01010101u) << 4);
+    const f16vec4 lo = f16vec4(unpack8(b0)) * dm.x + dm.y;
+    const f16vec4 hi = f16vec4(unpack8(b1)) * dm.x + dm.y;
+    return uvec4(packFloat2x16(lo.xy), packFloat2x16(lo.zw), packFloat2x16(hi.xy), packFloat2x16(hi.zw));
+}
+
+uvec4 fl_dequant8(const uint32_t coord, const uint32_t block_size, const uint32_t offset, const uint32_t binding_idx) {
+    const uint32_t ftype = binding_idx == BINDING_IDX_K ? FaTypeK : FaTypeV;
+    if (ftype == GGML_TYPE_Q5_1) {
+        const uint32_t ib = offset + coord / 32;
+        const uint32_t iqs = coord % 32;
+        const uint32_t qi = (iqs & 15) / 4;
+        if (binding_idx == BINDING_IDX_K) {
+            return fl_q5_1_to_f16x8(k_packed_q5_1_p32.data[ib].dm, k_packed_q5_1_p32.data[ib].qh,
+                                    k_packed_q5_1_p32.data[ib].qs[qi], k_packed_q5_1_p32.data[ib].qs[qi + 1], iqs);
+        }
+        return fl_q5_1_to_f16x8(v_packed_q5_1_p32.data[ib].dm, v_packed_q5_1_p32.data[ib].qh,
+                                v_packed_q5_1_p32.data[ib].qs[qi], v_packed_q5_1_p32.data[ib].qs[qi + 1], iqs);
+    }
+
+    const FLOAT_TYPEV4 lo = dequantize4(coord / block_size, coord % block_size, offset, binding_idx);
+    const FLOAT_TYPEV4 hi = dequantize4((coord + 4) / block_size, (coord + 4) % block_size, offset, binding_idx);
+    return uvec4(packFloat2x16(f16vec2(lo.xy)), packFloat2x16(f16vec2(lo.zw)),
+                 packFloat2x16(f16vec2(hi.xy)), packFloat2x16(f16vec2(hi.zw)));
+}
+#endif
+
 void fl_load_k(const uint32_t j, const uint32_t k_offset) {
     [[unroll]] for (uint32_t l = 0; l < FL_KLD; ++l) {
         const uint32_t idx = l * WorkGroupSize + gl_LocalInvocationIndex;
@@ -135,7 +173,17 @@ void fl_load_k(const uint32_t j, const uint32_t k_offset) {
             const uint32_t c = idx / (HSK_pad / 8);
             const uint32_t d = idx % (HSK_pad / 8);
             uint32_t row;
-            fl_kr[l] = fa_kv_index(j * Bc + c, row) ? data_ku[(k_offset + row * k_stride) / 8 + d] : uvec4(0);
+            if (!fa_kv_index(j * Bc + c, row)) {
+                fl_kr[l] = uvec4(0);
+                continue;
+            }
+#if !defined(BFLOAT16)
+            if (USE_DECODE_K) {
+                fl_kr[l] = fl_dequant8(row * k_stride * BLOCK_SIZE_K + 8 * d, BLOCK_SIZE_K, k_offset, BINDING_IDX_K);
+                continue;
+            }
+#endif
+            fl_kr[l] = data_ku[(k_offset + row * k_stride) / 8 + d];
         }
     }
 }
@@ -150,7 +198,17 @@ void fl_load_v(const uint32_t j, const uint32_t v_offset) {
                 c = (gl_LocalInvocationIndex / (HSV_pad / 8)) * FL_VLD + l;
             }
             uint32_t row;
-            fl_vr[l] = fa_kv_index(j * Bc + c, row) ? data_vu[(v_offset + row * v_stride) / 8 + d] : uvec4(0);
+            if (!fa_kv_index(j * Bc + c, row)) {
+                fl_vr[l] = uvec4(0);
+                continue;
+            }
+#if !defined(BFLOAT16)
+            if (USE_DECODE_V) {
+                fl_vr[l] = fl_dequant8(row * v_stride * BLOCK_SIZE_V + 8 * d, BLOCK_SIZE_V, v_offset, BINDING_IDX_V);
+                continue;
+            }
+#endif
+            fl_vr[l] = data_vu[(v_offset + row * v_stride) / 8 + d];
         }
     }
 }
