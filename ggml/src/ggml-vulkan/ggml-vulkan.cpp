@@ -1400,18 +1400,20 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
         (device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4) &&
          // AMD proprietary driver crashes compiling the flip shader
          device->driver_id != vk::DriverId::eAmdProprietary);
+    const bool flip_quant = k_type == GGML_TYPE_Q4_0 || k_type == GGML_TYPE_Q4_1 || k_type == GGML_TYPE_Q5_0 ||
+                            k_type == GGML_TYPE_Q5_1 || k_type == GGML_TYPE_Q8_0;
     if (allow_flip && !disable_flip && flip_arch && n_rows >= 64 &&
         (result.subgroup_size == 32 || result.subgroup_size == 64) &&
         hsk % 8 == 0 && hsv % 8 == 0 && hsk <= 256 && hsv <= 256 &&
-        k_type == v_type && (k_type == GGML_TYPE_F16 || k_type == GGML_TYPE_BF16)) {
+        k_type == v_type && (k_type == GGML_TYPE_F16 || k_type == GGML_TYPE_BF16 || flip_quant)) {
         result.flip = true;
         // Direct loads re-read each K/V tile per subgroup, staged wins once K/V and workgroup drift outgrow the caches
         const double kv_mib = (double)n_kv * n_kv_heads * (hsk + hsv) * ggml_type_size(k_type) / (1024.0 * 1024.0);
         const bool kv_cached = kv_mib * std::sqrt((double)n_rows) < 6000.0;
-        result.flip_direct = !device->uma && qk_ratio > 1 && device->vendor_id != VK_VENDOR_ID_NVIDIA && kv_cached;
+        result.flip_direct = !device->uma && qk_ratio > 1 && device->vendor_id != VK_VENDOR_ID_NVIDIA && kv_cached && !flip_quant;
         if (force_flip != nullptr && strcmp(force_flip, "kvsep") == 0) {
             result.flip_direct = false;
-        } else if (force_flip != nullptr && strcmp(force_flip, "direct") == 0) {
+        } else if (force_flip != nullptr && strcmp(force_flip, "direct") == 0 && !flip_quant) {
             result.flip_direct = true;
         }
         result.block_rows = num_subgroups * coopmat_block_rows;
