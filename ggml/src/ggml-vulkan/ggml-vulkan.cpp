@@ -1365,7 +1365,8 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
     const uint32_t num_subgroups = 4;
 
     // Halves K/V re-reads; only wins on UMA, regresses on discrete RDNA4
-    const bool double_block_rows = device->uma &&
+    const bool kv_quant = ggml_is_quantized(k_type) || ggml_is_quantized(v_type);
+    const bool double_block_rows = (device->uma || (kv_quant && device->architecture == AMD_RDNA3)) &&
         (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4) && n_rows >= 64;
     result.block_rows = double_block_rows ? 2 * coopmat_block_rows : coopmat_block_rows;
     result.block_cols = coopmat_block_cols * num_subgroups;
