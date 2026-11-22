@@ -989,6 +989,26 @@ struct vk_op_flash_attn_split_k_reduce_push_constants {
     uint32_t sinks;
 };
 
+struct vk_op_flash_attn_decode_vec_push_constants {
+    uint32_t KV;
+    uint32_t rows;
+    uint32_t gqa;
+    uint32_t n_row_groups;
+    uint32_t ne1;
+    uint32_t ne2;
+    uint32_t q_stride_tok;
+    uint32_t q_stride_head;
+    uint32_t k_stride_pos;
+    uint32_t k_stride_head;
+    uint32_t v_stride_pos;
+    uint32_t v_stride_head;
+    uint32_t m_stride_tok;
+    uint32_t has_mask;
+    uint32_t split_len;
+    uint32_t k_num;
+    float scale;
+};
+
 struct vk_op_flash_attn_mask_opt_push_constants {
     uint32_t nem0;
     uint32_t nem1;
