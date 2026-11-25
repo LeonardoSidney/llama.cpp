@@ -390,6 +390,11 @@ struct llama_file::impl {
         return fp_win32_direct != INVALID_HANDLE_VALUE && alignment > 1;
     }
 
+    bool can_read_direct_into(void * ptr) const {
+        GGML_UNUSED(ptr);
+        return true;
+    }
+
     ~impl() {
         if (fp_win32_direct != INVALID_HANDLE_VALUE) {
             CloseHandle(fp_win32_direct);
@@ -617,6 +622,17 @@ struct llama_file::impl {
         return fd != -1 && alignment > 1;
     }
 
+    bool can_read_direct_into(void * ptr) const {
+        if (!has_direct_io()) {
+            return true;
+        }
+        ssize_t ret = -1;
+        do {
+            ret = pread(fd, ptr, alignment, 0);
+        } while (ret == -1 && errno == EINTR);
+        return ret != -1;
+    }
+
     ~impl() {
         if (fd != -1) {
             close(fd);
@@ -651,6 +667,7 @@ size_t llama_file::size() const { return pimpl->size; }
 
 size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
 bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
+bool llama_file::can_read_direct_into(void * ptr) const { return pimpl->can_read_direct_into(ptr); }
 
 const char * llama_file::path() const { return pimpl->fname.c_str(); }
 
