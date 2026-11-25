@@ -9550,6 +9550,12 @@ static bool ggml_vk_flash_attn_decode_vec_eligible(const ggml_backend_vk_context
         return false;
     }
 
+    const int64_t sparse_min_ratio = 16;
+    const int32_t n_kv_max = mask ? ggml_get_op_params_i32(dst, 4) : 0;
+    if (n_kv_max > 0 && k->ne[1] >= sparse_min_ratio * n_kv_max) {
+        return false;
+    }
+
     if (mask != nullptr) {
         if (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1 || mask->ne[0] < k->ne[1] || mask->ne[1] < n_tokens) {
             return false;
