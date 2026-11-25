@@ -40,6 +40,7 @@ struct llama_file {
     size_t read_alignment() const;
     const char * path() const;
     bool has_direct_io() const;
+    bool can_read_direct_into(void * ptr) const;
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

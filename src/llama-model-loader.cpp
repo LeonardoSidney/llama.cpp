@@ -1843,6 +1843,21 @@ bool llama_model_loader::load_all_data(
             ggml_backend_name(upload_backend));
     }
 
+    std::vector<uint8_t> bounce_storage;
+    uint8_t * bounce_buffer = nullptr;
+    if (upload_backend && alignment > 1) {
+        const uintptr_t probe_ptr = (reinterpret_cast<uintptr_t>(host_ptrs[0]) + alignment - 1) & ~(alignment - 1);
+        const bool pinned_direct_ok = std::all_of(files.begin(), files.end(), [probe_ptr](const auto & file) {
+            return file->can_read_direct_into(reinterpret_cast<void *>(probe_ptr));
+        });
+        if (!pinned_direct_ok) {
+            bounce_storage.resize(buffer_size + alignment);
+            const uintptr_t bounce_ptr = (reinterpret_cast<uintptr_t>(bounce_storage.data()) + alignment - 1) & ~(alignment - 1);
+            bounce_buffer = reinterpret_cast<uint8_t *>(bounce_ptr);
+            LLAMA_LOG_INFO("%s: direct I/O cannot read into the pinned upload buffers, staging through a bounce buffer\n", __func__);
+        }
+    }
+
     std::vector<ggml_tensor *> tensors;
     for (struct ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
         tensors.push_back(cur);
@@ -1954,7 +1969,12 @@ bool llama_model_loader::load_all_data(
                         ggml_backend_event_synchronize(events[buffer_idx]);
 
                         // Read aligned chunk from file
-                        file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
+                        if (bounce_buffer) {
+                            file->read_raw_unsafe(bounce_buffer, read_size);
+                            memcpy(reinterpret_cast<void *>(ptr_dest_aligned), bounce_buffer, read_size);
+                        } else {
+                            file->read_raw_unsafe(reinterpret_cast<void *>(ptr_dest_aligned), read_size);
+                        }
 
                         // Calculate actual data portion (excluding alignment padding)
                         uintptr_t ptr_data = ptr_dest_aligned;
