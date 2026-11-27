@@ -88,10 +88,12 @@ layout (constant_id = 11) const uint DEVICE_ARCH = 0; // vk_device_architecture 
 #define VK_ARCH_AMD_RDNA4 5u
 
 #define BK 32
-#ifdef MUL_MAT_ID
-#define BK_STEP 2
+#if defined(MUL_MAT_ID)
+const uint BK_STEP = 2;
+#elif defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
+const uint BK_STEP = BN > 128 ? 2 : 4;
 #else
-#define BK_STEP 4
+const uint BK_STEP = 4;
 #endif
 #define GROUP_A_BUDGET (16u * 1024u * 1024u)
 
