@@ -16400,16 +16400,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // GQA with more query tokens than tile rows still uses split_k; one KV head so devices with few cores split too
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {4, 1}, 1024, 5, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 
-    for (int64_t kv : { 113, 1024, 4097, 70001 }) {
-        for (int64_t nb : { 1, 2, 3, 5, 8 }) {
-            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1, {0, 2, 1, 3}));
+    for (ggml_type kv_type : { GGML_TYPE_Q5_1, GGML_TYPE_Q8_0 }) {
+        for (int64_t kv : { 113, 1024, 4097, 70001 }) {
+            for (int64_t nb : { 1, 2, 3, 5, 8 }) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}));
+            }
         }
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 1024, 1, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 1024, 4, false, false, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 1024, 4, true, true, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 4097, 3, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 8, {1, 1}, 4097, 8, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 1024, 3, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}, false));
     }
-    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 1024, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1));
-    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 1024, 4, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1, {0, 2, 1, 3}));
-    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 1024, 4, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1, {0, 2, 1, 3}));
-    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 4097, 3, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1, {0, 2, 1, 3}));
-    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 8, {1, 1}, 4097, 8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1, {0, 2, 1, 3}));
 
     // dense-allocated (non-view) quant K/V at batch >= 64, in cache and native layouts
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 512, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
@@ -17421,9 +17424,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 65536, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 131072, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 131072, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
-    for (int64_t kv : { 512, 4096, 65536, 131072, 229376 }) {
-        for (int64_t nb : { 1, 8 }) {
-            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1, {0, 2, 1, 3}, false));
+    for (ggml_type kv_type : { GGML_TYPE_Q5_1, GGML_TYPE_Q8_0 }) {
+        for (int64_t kv : { 512, 4096, 65536, 131072, 229376 }) {
+            for (int64_t nb : { 1, 8 }) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}, false));
+            }
         }
     }
 

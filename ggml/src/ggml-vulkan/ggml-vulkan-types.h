@@ -1101,6 +1101,7 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_flash_attn_split_k_reduce;
     vk_pipeline pipeline_flash_attn_decode_vec_q5_1[8];
+    vk_pipeline pipeline_flash_attn_decode_vec_q8_0[8];
     bool fa_decode_vec_support;
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
