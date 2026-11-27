@@ -20,8 +20,21 @@ layout (constant_id = 1) const uint NUM_WAVES = 4;
 layout(local_size_x_id = 2, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer Q {float data_q[];};
-layout (binding = 1) readonly buffer K {uvec2 data_k[];};
-layout (binding = 2) readonly buffer V {uvec2 data_v[];};
+#if defined(DATA_A_Q8_0)
+#define KV_WORD uint
+#define KV_SCALE float
+const uint BLOCK_BYTES = 34;
+const uint K_WORDS = 9;
+const uint V_WORDS = 4;
+#else
+#define KV_WORD uvec2
+#define KV_SCALE vec2
+const uint K_WORDS = 3;
+const uint V_WORDS = 2;
+#endif
+
+layout (binding = 1) readonly buffer K {KV_WORD data_k[];};
+layout (binding = 2) readonly buffer V {KV_WORD data_v[];};
 layout (binding = 3) readonly buffer M {uint data_m[];};
 layout (binding = 4) writeonly buffer O {float data_o[];};
 layout (binding = 4) writeonly buffer OV4 {vec4 data_ov4[];};
@@ -63,9 +76,14 @@ uint row0;
 uint k_block;
 uint k_slot;
 uint v_block;
+uint v_word_offset[V_WORDS];
+#if defined(DATA_A_Q8_0)
+bool k_aligned;
+bool v_aligned;
+#else
 uint v_shift;
-uint v_pair;
 uint v_qh_shift;
+#endif
 uint kv_end;
 uint k_head_base;
 uint v_head_base;
@@ -74,17 +92,19 @@ bool own_row_valid;
 
 int q_packed[ROWS][8];
 float q_scale[ROWS];
+#if !defined(DATA_A_Q8_0)
 float q_sum[ROWS];
+#endif
 
 float m_own;
 float l_own;
 float o_acc[ROWS][8];
 
-uvec2 cur_k[3];
-uvec2 cur_v[KV_PER_STEP][2];
+KV_WORD cur_k[K_WORDS];
+KV_WORD cur_v[KV_PER_STEP][V_WORDS];
 float cur_mask;
-uvec2 next_k[3];
-uvec2 next_v[KV_PER_STEP][2];
+KV_WORD next_k[K_WORDS];
+KV_WORD next_v[KV_PER_STEP][V_WORDS];
 float next_mask;
 
 uint spread_high_bits(const uint bits4) {
@@ -117,22 +137,25 @@ void load_q() {
             q_packed[r][t] = int(packed);
         }
         q_scale[r] = d;
+#if !defined(DATA_A_Q8_0)
         q_sum[r] = row_valid ? sum : 0.0;
+#endif
     }
 }
 
-void load_step(const uint base, out uvec2 k_raw[3], out uvec2 v_raw[KV_PER_STEP][2], out float mask_value) {
+void load_step(const uint base, out KV_WORD k_raw[K_WORDS], out KV_WORD v_raw[KV_PER_STEP][V_WORDS], out float mask_value) {
     const uint k_pos = min(base + k_slot, kv_end - 1);
     const uint k_offset = k_pos * p.k_stride_pos + k_head_base;
-    k_raw[0] = data_k[k_offset];
-    k_raw[1] = data_k[k_offset + 1];
-    k_raw[2] = data_k[k_offset + 2];
+    [[unroll]] for (uint w = 0; w < K_WORDS; ++w) {
+        k_raw[w] = data_k[k_offset + w];
+    }
 
     [[unroll]] for (uint k = 0; k < KV_PER_STEP; ++k) {
         const uint v_pos = min(base + k, kv_end - 1);
         const uint v_offset = v_pos * p.v_stride_pos + v_head_base;
-        v_raw[k][0] = data_v[v_offset];
-        v_raw[k][1] = data_v[v_offset + v_pair];
+        [[unroll]] for (uint w = 0; w < V_WORDS; ++w) {
+            v_raw[k][w] = data_v[v_offset + v_word_offset[w]];
+        }
     }
 
     mask_value = 0.0;
@@ -142,17 +165,65 @@ void load_step(const uint base, out uvec2 k_raw[3], out uvec2 v_raw[KV_PER_STEP]
     }
 }
 
-void compute_step(const uint base, const uvec2 k_raw[3], const uvec2 v_raw[KV_PER_STEP][2], const float mask_value) {
-    const bool k_valid = base + k_slot < kv_end;
+#if defined(DATA_A_Q8_0)
+uint join_halves(const uint lo_word, const uint hi_word) {
+    return (lo_word >> 16) | (hi_word << 16);
+}
 
-    const vec2 k_dm = unpackHalf2x16(k_raw[0].x);
+float decode_k(const KV_WORD k_raw[K_WORDS], out int k_packed[8]) {
+    [[unroll]] for (uint t = 0; t < 8; ++t) {
+        k_packed[t] = int(k_aligned ? k_raw[t + 1] : join_halves(k_raw[t], k_raw[t + 1]));
+    }
+    const vec2 d_pair = unpackHalf2x16(k_raw[0]);
+    return k_aligned ? d_pair.y : d_pair.x;
+}
+
+void decode_v(const KV_WORD v_raw[V_WORDS], out float v_values[8]) {
+    const vec2 d_pair = unpackHalf2x16(v_raw[0]);
+    const float d = v_aligned ? d_pair.y : d_pair.x;
+    const uint lo = v_aligned ? v_raw[1] : join_halves(v_raw[1], v_raw[2]);
+    const uint hi = v_aligned ? v_raw[2] : join_halves(v_raw[2], v_raw[3]);
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        v_values[i] = d * float(bitfieldExtract(int(lo), int(8 * i), 8));
+        v_values[i + 4] = d * float(bitfieldExtract(int(hi), int(8 * i), 8));
+    }
+}
+
+float score_partial(const float k_d, const uint r, const int isum) {
+    return k_d * q_scale[r] * float(isum);
+}
+#else
+vec2 decode_k(const KV_WORD k_raw[K_WORDS], out int k_packed[8]) {
     const uint k_qh = k_raw[0].y;
     const uint k_qs[4] = { k_raw[1].x, k_raw[1].y, k_raw[2].x, k_raw[2].y };
-    int k_packed[8];
     [[unroll]] for (uint t = 0; t < 4; ++t) {
         k_packed[t] = int((k_qs[t] & 0x0F0F0F0Fu) | spread_high_bits((k_qh >> (4 * t)) & 0xFu));
         k_packed[t + 4] = int(((k_qs[t] >> 4) & 0x0F0F0F0Fu) | spread_high_bits((k_qh >> (16 + 4 * t)) & 0xFu));
     }
+    return unpackHalf2x16(k_raw[0].x);
+}
+
+void decode_v(const KV_WORD v_raw[V_WORDS], out float v_values[8]) {
+    const vec2 v_dm = unpackHalf2x16(v_raw[0].x);
+    const uint v_qh = v_raw[0].y >> v_qh_shift;
+    const uint lo = ((v_raw[1].x >> v_shift) & 0x0F0F0F0Fu) | spread_high_bits(v_qh & 0xFu);
+    const uint hi = ((v_raw[1].y >> v_shift) & 0x0F0F0F0Fu) | spread_high_bits((v_qh >> 4) & 0xFu);
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        v_values[i] = fma(v_dm.x, float((lo >> (8 * i)) & 0xFFu), v_dm.y);
+        v_values[i + 4] = fma(v_dm.x, float((hi >> (8 * i)) & 0xFFu), v_dm.y);
+    }
+}
+
+float score_partial(const vec2 k_dm, const uint r, const int isum) {
+    return k_dm.x * q_scale[r] * float(isum) + k_dm.y * q_sum[r];
+}
+#endif
+
+void compute_step(const uint base, const KV_WORD k_raw[K_WORDS], const KV_WORD v_raw[KV_PER_STEP][V_WORDS], const float mask_value) {
+    const bool k_valid = base + k_slot < kv_end;
+
+    int k_packed[8];
+    const KV_SCALE k_scale = decode_k(k_raw, k_packed);
 
     float s_own = NEG_INF;
     [[unroll]] for (uint r = 0; r < ROWS; ++r) {
@@ -160,7 +231,7 @@ void compute_step(const uint base, const uvec2 k_raw[3], const uvec2 v_raw[KV_PE
         [[unroll]] for (uint t = 0; t < 8; ++t) {
             isum = dotPacked4x8AccSatEXT(q_packed[r][t], k_packed[t], isum);
         }
-        const float partial = k_dm.x * q_scale[r] * float(isum) + k_dm.y * q_sum[r];
+        const float partial = score_partial(k_scale, r, isum);
         const float score = subgroupClusteredAdd(partial, 8);
         s_own = r == k_block ? score : s_own;
     }
@@ -187,13 +258,10 @@ void compute_step(const uint base, const uvec2 k_raw[3], const uvec2 v_raw[KV_PE
 
     f16vec2 v_pairs[KV_PER_STEP / 2][8];
     [[unroll]] for (uint k = 0; k < KV_PER_STEP; ++k) {
-        const vec2 v_dm = unpackHalf2x16(v_raw[k][0].x);
-        const uint v_qh = v_raw[k][0].y >> v_qh_shift;
-        const uint lo = ((v_raw[k][1].x >> v_shift) & 0x0F0F0F0Fu) | spread_high_bits(v_qh & 0xFu);
-        const uint hi = ((v_raw[k][1].y >> v_shift) & 0x0F0F0F0Fu) | spread_high_bits((v_qh >> 4) & 0xFu);
-        [[unroll]] for (uint i = 0; i < 4; ++i) {
-            v_pairs[k / 2][i][k % 2] = float16_t(fma(v_dm.x, float((lo >> (8 * i)) & 0xFFu), v_dm.y));
-            v_pairs[k / 2][i + 4][k % 2] = float16_t(fma(v_dm.x, float((hi >> (8 * i)) & 0xFFu), v_dm.y));
+        float v_values[8];
+        decode_v(v_raw[k], v_values);
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            v_pairs[k / 2][i][k % 2] = float16_t(v_values[i]);
         }
     }
 
@@ -293,9 +361,25 @@ void main() {
     k_slot = lane / 8;
     v_block = lane / 4;
     const uint v_quarter = lane % 4;
+#if defined(DATA_A_Q8_0)
+    k_aligned = (k_block & 1) != 0;
+    v_aligned = (v_block & 1) != 0;
+    const uint k_block_word = (BLOCK_BYTES * k_block) / 4;
+    const uint v_block_word = (BLOCK_BYTES * v_block) / 4;
+    const uint v_qs_word = (BLOCK_BYTES * v_block + 2 + 8 * v_quarter) / 4 - v_block_word;
+    const uint v_straddle = v_aligned ? 0 : 1;
+    v_word_offset[0] = 0;
+    v_word_offset[1] = v_qs_word;
+    v_word_offset[2] = v_qs_word + 1;
+    v_word_offset[3] = v_qs_word + 1 + v_straddle;
+#else
     v_shift = (v_quarter >> 1) * 4;
-    v_pair = 1 + (v_quarter & 1);
     v_qh_shift = v_quarter * 8;
+    const uint k_block_word = k_block * 3;
+    const uint v_block_word = v_block * 3;
+    v_word_offset[0] = 0;
+    v_word_offset[1] = 1 + (v_quarter & 1);
+#endif
 
     load_q();
 
@@ -314,8 +398,8 @@ void main() {
 
     const uint kv_start = split * p.split_len;
     kv_end = min(p.KV, kv_start + p.split_len);
-    k_head_base = kv_head * p.k_stride_head + k_block * 3;
-    v_head_base = kv_head * p.v_stride_head + v_block * 3;
+    k_head_base = kv_head * p.k_stride_head + k_block_word;
+    v_head_base = kv_head * p.v_stride_head + v_block_word;
 
     const uint step_stride = KV_PER_STEP * NUM_WAVES;
     uint base = kv_start + wave * KV_PER_STEP;
