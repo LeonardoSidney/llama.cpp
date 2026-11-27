@@ -3011,6 +3011,12 @@ struct llama_model_qwen35 : public llama_model_base {
 
     struct graph_mtp : public llm_graph_context {
         graph_mtp(const llm_graph_params & params);
+    private:
+        ggml_tensor * build_lm_head(
+                    ggml_tensor * head_w,
+                    ggml_tensor * cur) const;
+
+        int64_t special_tail_start(int64_t n_vocab) const;
     };
 
     // if false, the derived model does not use the LM head and builds its own output
