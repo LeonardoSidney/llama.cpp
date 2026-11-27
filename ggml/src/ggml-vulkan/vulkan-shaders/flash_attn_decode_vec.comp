@@ -178,14 +178,25 @@ float decode_k(const KV_WORD k_raw[K_WORDS], out int k_packed[8]) {
     return k_aligned ? d_pair.y : d_pair.x;
 }
 
-void decode_v(const KV_WORD v_raw[V_WORDS], out float v_values[8]) {
-    const vec2 d_pair = unpackHalf2x16(v_raw[0]);
-    const float d = v_aligned ? d_pair.y : d_pair.x;
-    const uint lo = v_aligned ? v_raw[1] : join_halves(v_raw[1], v_raw[2]);
-    const uint hi = v_aligned ? v_raw[2] : join_halves(v_raw[2], v_raw[3]);
-    [[unroll]] for (uint i = 0; i < 4; ++i) {
-        v_values[i] = d * float(bitfieldExtract(int(lo), int(8 * i), 8));
-        v_values[i + 4] = d * float(bitfieldExtract(int(hi), int(8 * i), 8));
+void build_v_pairs(const KV_WORD v_raw[KV_PER_STEP][V_WORDS], out f16vec2 v_pairs[KV_PER_STEP / 2][8]) {
+    uvec2 v_bytes[KV_PER_STEP];
+    float16_t v_d[KV_PER_STEP];
+    [[unroll]] for (uint k = 0; k < KV_PER_STEP; ++k) {
+        v_bytes[k].x = v_aligned ? v_raw[k][1] : join_halves(v_raw[k][1], v_raw[k][2]);
+        v_bytes[k].y = v_aligned ? v_raw[k][2] : join_halves(v_raw[k][2], v_raw[k][3]);
+        const f16vec2 d_pair = unpackFloat2x16(v_raw[k][0]);
+        v_d[k] = v_aligned ? d_pair.y : d_pair.x;
+    }
+
+    [[unroll]] for (uint j = 0; j < KV_PER_STEP / 2; ++j) {
+        const f16vec2 d_pair = f16vec2(v_d[2 * j], v_d[2 * j + 1]);
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            const uint word_a = i < 4 ? v_bytes[2 * j].x : v_bytes[2 * j].y;
+            const uint word_b = i < 4 ? v_bytes[2 * j + 1].x : v_bytes[2 * j + 1].y;
+            const uint shift = 8 * (i % 4);
+            const uint byte_pair = ((word_a >> shift) & 0xFFu) | (((word_b >> shift) & 0xFFu) << 16);
+            v_pairs[j][i] = (unpackFloat2x16(byte_pair ^ 0x64806480u) - f16vec2(1152.0hf)) * d_pair;
+        }
     }
 }
 
@@ -203,14 +214,16 @@ vec2 decode_k(const KV_WORD k_raw[K_WORDS], out int k_packed[8]) {
     return unpackHalf2x16(k_raw[0].x);
 }
 
-void decode_v(const KV_WORD v_raw[V_WORDS], out float v_values[8]) {
-    const vec2 v_dm = unpackHalf2x16(v_raw[0].x);
-    const uint v_qh = v_raw[0].y >> v_qh_shift;
-    const uint lo = ((v_raw[1].x >> v_shift) & 0x0F0F0F0Fu) | spread_high_bits(v_qh & 0xFu);
-    const uint hi = ((v_raw[1].y >> v_shift) & 0x0F0F0F0Fu) | spread_high_bits((v_qh >> 4) & 0xFu);
-    [[unroll]] for (uint i = 0; i < 4; ++i) {
-        v_values[i] = fma(v_dm.x, float((lo >> (8 * i)) & 0xFFu), v_dm.y);
-        v_values[i + 4] = fma(v_dm.x, float((hi >> (8 * i)) & 0xFFu), v_dm.y);
+void build_v_pairs(const KV_WORD v_raw[KV_PER_STEP][V_WORDS], out f16vec2 v_pairs[KV_PER_STEP / 2][8]) {
+    [[unroll]] for (uint k = 0; k < KV_PER_STEP; ++k) {
+        const vec2 v_dm = unpackHalf2x16(v_raw[k][0].x);
+        const uint v_qh = v_raw[k][0].y >> v_qh_shift;
+        const uint lo = ((v_raw[k][1].x >> v_shift) & 0x0F0F0F0Fu) | spread_high_bits(v_qh & 0xFu);
+        const uint hi = ((v_raw[k][1].y >> v_shift) & 0x0F0F0F0Fu) | spread_high_bits((v_qh >> 4) & 0xFu);
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            v_pairs[k / 2][i][k % 2] = float16_t(fma(v_dm.x, float((lo >> (8 * i)) & 0xFFu), v_dm.y));
+            v_pairs[k / 2][i + 4][k % 2] = float16_t(fma(v_dm.x, float((hi >> (8 * i)) & 0xFFu), v_dm.y));
+        }
     }
 }
 
@@ -257,13 +270,7 @@ void compute_step(const uint base, const KV_WORD k_raw[K_WORDS], const KV_WORD v
     }
 
     f16vec2 v_pairs[KV_PER_STEP / 2][8];
-    [[unroll]] for (uint k = 0; k < KV_PER_STEP; ++k) {
-        float v_values[8];
-        decode_v(v_raw[k], v_values);
-        [[unroll]] for (uint i = 0; i < 8; ++i) {
-            v_pairs[k / 2][i][k % 2] = float16_t(v_values[i]);
-        }
-    }
+    build_v_pairs(v_raw, v_pairs);
 
     [[unroll]] for (uint r = 0; r < ROWS; ++r) {
         [[unroll]] for (uint j = 0; j < KV_PER_STEP / 2; ++j) {
