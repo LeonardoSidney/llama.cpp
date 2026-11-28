@@ -719,25 +719,26 @@ ggml_tensor * llama_model_qwen35::graph_mtp::build_lm_head(
     ggml_tensor * cur_mm = build_hadamard_input(head_w, cur);
 
     ggml_tensor * w_head = ggml_view_2d(ctx0, head_w, head_w->ne[0], n_head_rows, head_w->nb[1], 0);
-    ggml_tensor * w_tail = ggml_view_2d(ctx0, head_w, head_w->ne[0], n_vocab - tail_start, head_w->nb[1], tail_start * head_w->nb[1]);
-
     ggml_tensor * logits_head = ggml_mul_mat(ctx0, w_head, cur_mm);
-    ggml_tensor * logits_tail = ggml_mul_mat(ctx0, w_tail, cur_mm);
     prec_policy.apply(logits_head, head_w);
-    prec_policy.apply(logits_tail, head_w);
 
     ggml_tensor * gap = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, tail_start - n_head_rows, cur->ne[1]);
     gap = ggml_fill(ctx0, gap, -INFINITY);
 
     ggml_tensor * logits = ggml_concat(ctx0, logits_head, gap, 0);
-    logits = ggml_concat(ctx0, logits, logits_tail, 0);
+    if (tail_start < n_vocab) {
+        ggml_tensor * w_tail = ggml_view_2d(ctx0, head_w, head_w->ne[0], n_vocab - tail_start, head_w->nb[1], tail_start * head_w->nb[1]);
+        ggml_tensor * logits_tail = ggml_mul_mat(ctx0, w_tail, cur_mm);
+        prec_policy.apply(logits_tail, head_w);
+        logits = ggml_concat(ctx0, logits, logits_tail, 0);
+    }
     cb(logits, "mtp_draft_lm_head", -1);
 
     return logits;
 }
 
 int64_t llama_model_qwen35::graph_mtp::special_tail_start(int64_t n_vocab) const {
-    int64_t tail_start = n_vocab;
+    int64_t tail_start = std::min<int64_t>(n_vocab, model.vocab.n_tokens());
     while (tail_start > 0 && !(model.vocab.token_get_attr((llama_token) (tail_start - 1)) & LLAMA_TOKEN_ATTR_NORMAL)) {
         --tail_start;
     }
