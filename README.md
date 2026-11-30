@@ -1,3 +1,25 @@
+## Fork Performance Optimizations
+
+This fork includes custom performance optimizations targeting AMD RDNA3 (Vulkan) and speculative decoding / model loading:
+
+### Vulkan (RDNA3) - Flash Attention
+- **Quantized KV in 64-row coopmat1 flip prefill**: Dequantizes legacy quantized K/V (`q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`) to `f16` while staging tiles in LDS, with dedicated 8-value `q5_1` and packed-math `q8_0` decode paths (`pp2048 @ d32768`: 436 -> 571 t/s on RX 7900 XTX, Qwen3.5 27B Q4_K_M, `q5_1` KV).
+- **32-row FA tiles for quantized KV**: Doubles tile rows from 16 to 32 on discrete RDNA3 for paths not using the flip kernel, halving quantized K/V re-reads (`pp2048 @ d32768`: 385 -> 436 t/s).
+- **Split-KV decode FA kernel (`q5_1` and `q8_0`)**: Adds `flash_attn_decode_vec.comp` for head size 256 and up to 8 tokens using online softmax over 4 KV positions per step, `int8` Q `dot4` for K, `v_dot2_f32_f16` for V, packed `f16` V dequantization for `q8_0`, and token x GQA head row packing (disable with `GGML_VK_DISABLE_FA_DECODE_VEC=1`).
+  - `q5_1` KV (Qwen3.8 27B UD-Q4_K_XL): `tg64 @ d65536` 30.76 -> 34.30 t/s, `tg32 @ d131072` 25.96 -> 31.24 t/s, `pp8 @ d65536` 79.97 -> 117.93 t/s.
+  - `q8_0` KV (Qwen3.8 27B UD-Q4_K_XL): `tg64 @ d131072` 26.59 -> 30.09 t/s, `pp4 @ d131072` 46.12 -> 65.84 t/s.
+- **Sparse FA handoff**: Skips the split-KV decode kernel when `n_kv_max` is at least 16x smaller than the KV length so the sparse gather path handles it.
+
+### Vulkan (RDNA3) - Matrix Multiplication (MMQ)
+- **128x256 wide-N MMQ tile**: Enabled for `iq4_xs`, `q4_K`, `q5_K`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`, `iq4_nl`, `mxfp4`, `q3_K`, and `q6_K`. For `d/m` types (`q4_1`, `q5_1`, `q4_K`, `q5_K`), stages 2 K steps per barrier to keep LDS at 37 KB within the 64 KB limit (`pp512`: 784.39 -> 814.46 t/s, `pp2048`: 777.66 -> 806.52 t/s on Qwen3.8 27B UD-Q4_K_XL; `MUL_MAT n=512` up to +10.5% on `q3_K`).
+- **Single-token matvec**: Skips MMVQ for single-token matvec on RDNA3.
+
+### Speculative Decoding & Model Loading
+- **`--spec-draft-vocab N`**: Scores only vocab prefix `[0, N)` plus trailing special tokens in `qwen35` MTP draft steps using views of the existing LM head weight (zero extra memory; ~+8% t/s with `98304` on Qwen3.8 27B UD-Q4_K_XL, 77.2-79.3 -> 84.5-85.6 t/s).
+- **Direct I/O bounce buffer**: Probes `O_DIRECT` `pread` into pinned upload buffers and stages through an aligned host bounce buffer + `memcpy` when needed.
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
