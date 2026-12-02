@@ -272,9 +272,12 @@ void compute_step(const uint base, const KV_WORD k_raw[K_WORDS], const KV_WORD v
     f16vec2 v_pairs[KV_PER_STEP / 2][8];
     build_v_pairs(v_raw, v_pairs);
 
+    // lane 16 * j + r packs the weights of row r at positions 2 * j and 2 * j + 1
+    const uint p_packed = packFloat2x16(f16vec2(p_own, subgroupShuffleXor(p_own, 8)));
+
     [[unroll]] for (uint r = 0; r < ROWS; ++r) {
         [[unroll]] for (uint j = 0; j < KV_PER_STEP / 2; ++j) {
-            const f16vec2 p_pair = f16vec2(subgroupBroadcast(p_own, (2 * j) * 8 + r), subgroupBroadcast(p_own, (2 * j + 1) * 8 + r));
+            const f16vec2 p_pair = unpackFloat2x16(subgroupBroadcast(p_packed, 16 * j + r));
             [[unroll]] for (uint i = 0; i < 8; ++i) {
                 o_acc[r][i] = v_dot2_f32_f16(p_pair, v_pairs[j][i], o_acc[r][i]);
             }
