@@ -8,6 +8,10 @@ This fork includes custom performance optimizations targeting AMD RDNA3 (Vulkan)
 - **Split-KV decode FA kernel (`q5_1` and `q8_0`)**: Adds `flash_attn_decode_vec.comp` for head size 256 and up to 8 tokens using online softmax over 4 KV positions per step, `int8` Q `dot4` for K, `v_dot2_f32_f16` for V, packed `f16` V dequantization for `q8_0`, and token x GQA head row packing (disable with `GGML_VK_DISABLE_FA_DECODE_VEC=1`).
   - `q5_1` KV (Qwen3.8 27B UD-Q4_K_XL): `tg64 @ d65536` 30.76 -> 34.30 t/s, `tg32 @ d131072` 25.96 -> 31.24 t/s, `pp8 @ d65536` 79.97 -> 117.93 t/s.
   - `q8_0` KV (Qwen3.8 27B UD-Q4_K_XL): `tg64 @ d131072` 26.59 -> 30.09 t/s, `pp4 @ d131072` 46.12 -> 65.84 t/s.
+- **Packed softmax weights in the split-KV decode kernel**: Each lane packs its softmax weight with the one 8 lanes away as an `f16` pair once per step, so the P*V loop needs one broadcast per position pair and no per-row `f32` -> `f16` conversions. Speeds up the MTP / speculative verify batches (2-8 tokens) by 8-10% per FA call (`FLASH_ATTN_EXT` hsk 256, GQA 6, kv 131072, us per layer):
+  - `q8_0` KV: 2 tokens 561.0 -> 511.4, 4 tokens 984.2 -> 897.6, 8 tokens 1910.9 -> 1724.2 (1 token 411.9 -> 407.0).
+  - `q5_1` KV: 2 tokens 574.1 -> 531.4, 4 tokens 987.1 -> 901.8, 8 tokens 1925.9 -> 1757.5 (1 token 326.6 -> 319.1).
+  - In the model (Qwen3.8 27B UD-Q4_K_XL, `q8_0` KV) this is about 1.4 ms per verify batch at 131k context: `pp4 @ d65536` 83.09 -> 85.74 t/s, `pp4 @ d131072` 71.38 -> 72.01 t/s (within run noise).
 - **Sparse FA handoff**: Skips the split-KV decode kernel when `n_kv_max` is at least 16x smaller than the KV length so the sparse gather path handles it.
 
 ### Vulkan (RDNA3) - Matrix Multiplication (MMQ)
