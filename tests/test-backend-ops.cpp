@@ -16507,7 +16507,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 131072, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     for (ggml_type kv_type : { GGML_TYPE_Q5_1, GGML_TYPE_Q8_0 }) {
         for (int64_t kv : { 512, 4096, 65536, 131072, 229376 }) {
-            for (int64_t nb : { 1, 8 }) {
+            for (int64_t nb : { 1, 2, 4, 8 }) {
                 test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}, false));
             }
         }
