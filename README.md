@@ -2,8 +2,12 @@
 
 This fork includes custom performance optimizations targeting AMD RDNA3 (Vulkan) and speculative decoding / model loading:
 
+### Requirements for the Flash Attention paths
+- **Flash attention on** (`-fa on`) and the **same type for K and V** (`-ctk` = `-ctv`).
+- **No `kv_rows`**: the split-KV decode kernel and the quantized-KV flip prefill don't support the `kv_rows` input that upstream FA uses with a unified KV cache, so both fall back to the upstream kernels when it is present. `kv_rows` is only used when the KV cache is unified, so keep `kv_unified = false`: pass an explicit `--parallel N` (the default is 1) and leave `--kv-unified` unset. `--parallel -1` (auto) turns the unified cache on. To keep a unified cache and still use these paths, set `LLAMA_KV_ROWS_DISABLE=1`. The server log shows the active mode at startup: `load_model: initializing, n_slots = 1, n_ctx_slot = ..., kv_unified = 'false'`.
+
 ### Vulkan (RDNA3) - Flash Attention
-- **Quantized KV in 64-row coopmat1 flip prefill**: Dequantizes legacy quantized K/V (`q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`) to `f16` while staging tiles in LDS, with dedicated 8-value `q5_1` and packed-math `q8_0` decode paths (`pp2048 @ d32768`: 436 -> 571 t/s on RX 7900 XTX, Qwen3.5 27B Q4_K_M, `q5_1` KV).
+- **Quantized KV in 64-row coopmat1 flip prefill**: Dequantizes legacy quantized K/V (`q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`) to `f16` while staging tiles in LDS, with dedicated 8-value `q5_1` and packed-math `q8_0` decode paths (`pp2048 @ d32768`: 436 -> 571 t/s on RX 7900 XTX, Qwen3.5 27B Q4_K_M, `q5_1` KV). On RDNA3 this path also replaces upstream's separate dequant-to-`f16` pass for `q8_0` (Qwen3.8 27B UD-Q4_K_XL, `q8_0` KV: `pp512 @ d32768` 540.75 -> 596.66 t/s, `@ d65536` 405.72 -> 471.40 t/s).
 - **32-row FA tiles for quantized KV**: Doubles tile rows from 16 to 32 on discrete RDNA3 for paths not using the flip kernel, halving quantized K/V re-reads (`pp2048 @ d32768`: 385 -> 436 t/s).
 - **Split-KV decode FA kernel (`q5_1` and `q8_0`)**: Adds `flash_attn_decode_vec.comp` for head size 256 and up to 8 tokens using online softmax over 4 KV positions per step, `int8` Q `dot4` for K, `v_dot2_f32_f16` for V, packed `f16` V dequantization for `q8_0`, and token x GQA head row packing (disable with `GGML_VK_DISABLE_FA_DECODE_VEC=1`).
   - `q5_1` KV (Qwen3.8 27B UD-Q4_K_XL): `tg64 @ d65536` 30.76 -> 34.30 t/s, `tg32 @ d131072` 25.96 -> 31.24 t/s, `pp8 @ d65536` 79.97 -> 117.93 t/s.
@@ -12,11 +16,10 @@ This fork includes custom performance optimizations targeting AMD RDNA3 (Vulkan)
   - `q8_0` KV: 2 tokens 561.0 -> 511.4, 4 tokens 984.2 -> 897.6, 8 tokens 1910.9 -> 1724.2 (1 token 411.9 -> 407.0).
   - `q5_1` KV: 2 tokens 574.1 -> 531.4, 4 tokens 987.1 -> 901.8, 8 tokens 1925.9 -> 1757.5 (1 token 326.6 -> 319.1).
   - In the model (Qwen3.8 27B UD-Q4_K_XL, `q8_0` KV) this is about 1.4 ms per verify batch at 131k context: `pp4 @ d65536` 83.09 -> 85.74 t/s, `pp4 @ d131072` 71.38 -> 72.01 t/s (within run noise).
-- **Sparse FA handoff**: Skips the split-KV decode kernel when `n_kv_max` is at least 16x smaller than the KV length so the sparse gather path handles it.
+- **Sparse FA handoff**: Skips the split-KV decode kernel when `n_kv_max` is at least 16x smaller than the KV length so the sparse gather path handles it. It is also skipped when the FA op reads `kv_rows` (unified KV cache), which it does not support.
 
 ### Vulkan (RDNA3) - Matrix Multiplication (MMQ)
 - **128x256 wide-N MMQ tile**: Enabled for `iq4_xs`, `q4_K`, `q5_K`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`, `iq4_nl`, `mxfp4`, `q3_K`, and `q6_K`. For `d/m` types (`q4_1`, `q5_1`, `q4_K`, `q5_K`), stages 2 K steps per barrier to keep LDS at 37 KB within the 64 KB limit (`pp512`: 784.39 -> 814.46 t/s, `pp2048`: 777.66 -> 806.52 t/s on Qwen3.8 27B UD-Q4_K_XL; `MUL_MAT n=512` up to +10.5% on `q3_K`).
-- **Single-token matvec**: Skips MMVQ for single-token matvec on RDNA3.
 
 ### Speculative Decoding & Model Loading
 - **`--spec-draft-vocab N`**: Scores only vocab prefix `[0, N)` plus trailing special tokens in `qwen35` MTP draft steps using views of the existing LM head weight (zero extra memory; ~+8% t/s with `98304` on Qwen3.8 27B UD-Q4_K_XL, 77.2-79.3 -> 84.5-85.6 t/s).
