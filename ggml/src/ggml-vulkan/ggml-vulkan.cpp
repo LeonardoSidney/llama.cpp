@@ -8044,10 +8044,6 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
             return false;
         }
 
-        if (device->architecture == vk_device_architecture::AMD_RDNA3) {
-            return false;
-        }
-
         switch (src0_type) {
         case GGML_TYPE_Q8_0:
             return device->architecture == vk_device_architecture::AMD_GCN;
@@ -9645,7 +9641,7 @@ static uint32_t ggml_vk_flash_attn_decode_vec_word_bytes(ggml_type kv_type) {
 
 static bool ggml_vk_flash_attn_decode_vec_eligible(const ggml_backend_vk_context * ctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v,
                                                    const ggml_tensor * mask, const ggml_tensor * sinks, const ggml_tensor * dst) {
-    if (!ctx->device->fa_decode_vec_support || sinks != nullptr) {
+    if (!ctx->device->fa_decode_vec_support || sinks != nullptr || dst->src[5] != nullptr) {
         return false;
     }
     if (k->type != v->type || (k->type != GGML_TYPE_Q5_1 && k->type != GGML_TYPE_Q8_0) || q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
@@ -9924,7 +9920,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
     // Query reuse must cover the conversion and synchronization cost.
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
-    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+    const bool quant_kv_flip = !kv_rows && k_quant && k->type == v->type &&
+                               ctx->device->architecture == vk_device_architecture::AMD_RDNA3 &&
+                               get_fa_tuning_params(ctx->device, HSK, HSV, neq1, KV, nek2, k->type, v->type, f32acc, qk_ratio, false).flip;
+    const bool use_dequant_kv = !quant_kv_flip && ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
                                 k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
