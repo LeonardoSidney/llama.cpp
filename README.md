@@ -2,6 +2,27 @@
 
 This fork includes custom performance optimizations targeting AMD RDNA3 (Vulkan) and speculative decoding / model loading:
 
+### Test setup
+- **GPU**: PowerColor Hellhound RX 7900 XTX at stock settings, core clock locked at 1980 MHz (the card's stock clock). RADV (Mesa 26.3.1), Linux 7.3.
+- **Build**: `cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_HIP=ON -DGPU_TARGETS=gfx1100 -DGGML_LTO=ON -DGGML_HIP_GRAPHS=ON`, then `cmake --build build --parallel $(nproc)`. The before and after builds of each comparison use the same configuration.
+- **Model**: Qwen3.8 27B UD-Q4_K_XL unless an entry names another model.
+- **`llama-bench`** (used for the `pp` / `tg` numbers):
+
+  ```sh
+  llama-bench -m Qwen3.8-27B-UD-Q4_K_XL.gguf -dev Vulkan0 -ngl 99 -fa 1 -ctk q8_0 -ctv q8_0 -ub 512 -r 5 -p 512 -n 0 -d 32768
+  ```
+
+  `ppN` is `-p N -n 0`, `tgN` is `-p 0 -n N`, `@ dD` is `-d D`, and the KV type named in an entry goes into `-ctk` / `-ctv`. Run each test in its own invocation: combining `-p` and `-n` at large depths re-creates the context near the VRAM limit and gives wrong `tg` numbers. Before and after runs are interleaved.
+- **`llama-server`** with MTP speculative decoding, the setup that uses every optimization below (~99 t/s on coding prompts):
+
+  ```sh
+  llama-server -m Qwen3.8-27B-UD-Q4_K_XL.gguf -dev Vulkan0 -ngl all -fa on -np 1 -c 163840 -ctk q8_0 -ctv q8_0 \
+    --spec-type draft-mtp -devd Vulkan0 -ngld all -ctkd q5_1 -ctvd q5_1 \
+    --spec-draft-n-max 4 --spec-draft-p-min 0.4 --spec-draft-sampling probabilistic --spec-draft-vocab 98304
+  ```
+
+  The `--spec-draft-vocab` numbers below were measured with `--spec-draft-n-max 3`.
+
 ### Requirements for the Flash Attention paths
 - **Flash attention on** (`-fa on`) and the **same type for K and V** (`-ctk` = `-ctv`).
 - **No `kv_rows`**: the split-KV decode kernel and the quantized-KV flip prefill don't support the `kv_rows` input that upstream FA uses with a unified KV cache, so both fall back to the upstream kernels when it is present. `kv_rows` is only used when the KV cache is unified, so keep `kv_unified = false`: pass an explicit `--parallel N` (the default is 1) and leave `--kv-unified` unset. `--parallel -1` (auto) turns the unified cache on. To keep a unified cache and still use these paths, set `LLAMA_KV_ROWS_DISABLE=1`. The server log shows the active mode at startup: `load_model: initializing, n_slots = 1, n_ctx_slot = ..., kv_unified = 'false'`.
@@ -20,6 +41,9 @@ This fork includes custom performance optimizations targeting AMD RDNA3 (Vulkan)
 
 ### Vulkan (RDNA3) - Matrix Multiplication (MMQ)
 - **128x256 wide-N MMQ tile**: Enabled for `iq4_xs`, `q4_K`, `q5_K`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`, `iq4_nl`, `mxfp4`, `q3_K`, and `q6_K`. For `d/m` types (`q4_1`, `q5_1`, `q4_K`, `q5_K`), stages 2 K steps per barrier to keep LDS at 37 KB within the 64 KB limit (`pp512`: 784.39 -> 814.46 t/s, `pp2048`: 777.66 -> 806.52 t/s on Qwen3.8 27B UD-Q4_K_XL; `MUL_MAT n=512` up to +10.5% on `q3_K`).
+
+### Vulkan - Operator Fusion
+- **Residual ADD fused into multi-token mat-vec**: Fuses `MUL_MAT` + `ADD` (and `MUL_MAT` + `ADD` + `ADD`) into the mat-vec shader for 2-5 tokens, the size of the MTP / speculative verify batches up to `--spec-draft-n-max 4`, so a verify batch dispatches 49 residual `ADD`s instead of 175. Fusion is capped at 5 tokens: at 8 the fused epilogue makes each mat-vec ~5% slower and `pp8` lost 1.1%. Qwen3.8 27B UD-Q4_K_XL, `q8_0` KV, interleaved runs: `pp2` 74.61 -> 74.89 t/s, `pp3` 109.34 -> 110.17 t/s, `pp4` 134.01 -> 135.37 t/s (mean of 3), `pp5` 150.21 -> 151.52 t/s (mean of 6), `pp8` unchanged (198.26 -> 198.54 t/s). No flag is needed, but the gain only shows with speculative decoding (`--spec-type draft-mtp` or ngram) and `--spec-draft-n-max` <= 4: plain generation runs 1 token at a time (already fused upstream) and prompt processing uses MMQ, not mat-vec.
 
 ### Speculative Decoding & Model Loading
 - **`--spec-draft-vocab N`**: Scores only vocab prefix `[0, N)` plus trailing special tokens in `qwen35` MTP draft steps using views of the existing LM head weight (zero extra memory; ~+8% t/s with `98304` on Qwen3.8 27B UD-Q4_K_XL, 77.2-79.3 -> 84.5-85.6 t/s).
