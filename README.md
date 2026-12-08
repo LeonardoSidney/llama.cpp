@@ -21,6 +21,9 @@ This fork includes custom performance optimizations targeting AMD RDNA3 (Vulkan)
 ### Vulkan (RDNA3) - Matrix Multiplication (MMQ)
 - **128x256 wide-N MMQ tile**: Enabled for `iq4_xs`, `q4_K`, `q5_K`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`, `iq4_nl`, `mxfp4`, `q3_K`, and `q6_K`. For `d/m` types (`q4_1`, `q5_1`, `q4_K`, `q5_K`), stages 2 K steps per barrier to keep LDS at 37 KB within the 64 KB limit (`pp512`: 784.39 -> 814.46 t/s, `pp2048`: 777.66 -> 806.52 t/s on Qwen3.8 27B UD-Q4_K_XL; `MUL_MAT n=512` up to +10.5% on `q3_K`).
 
+### Vulkan - Operator Fusion
+- **Residual ADD fused into multi-token mat-vec**: Fuses `MUL_MAT` + `ADD` (and `MUL_MAT` + `ADD` + `ADD`) into the mat-vec shader for 2-4 tokens, the size of the MTP / speculative verify batches, so a verify batch dispatches 49 residual `ADD`s instead of 175. Fusion is capped at 4 tokens: at 8 the fused epilogue makes each mat-vec ~5% slower and `pp8` lost 1.1%. Qwen3.8 27B UD-Q4_K_XL, `q8_0` KV, mean of 3 interleaved runs: `pp2` 74.61 -> 74.89 t/s, `pp3` 109.34 -> 110.17 t/s, `pp4` 134.01 -> 135.37 t/s, `pp8` unchanged (198.26 -> 198.54 t/s).
+
 ### Speculative Decoding & Model Loading
 - **`--spec-draft-vocab N`**: Scores only vocab prefix `[0, N)` plus trailing special tokens in `qwen35` MTP draft steps using views of the existing LM head weight (zero extra memory; ~+8% t/s with `98304` on Qwen3.8 27B UD-Q4_K_XL, 77.2-79.3 -> 84.5-85.6 t/s).
 - **Direct I/O bounce buffer**: Probes `O_DIRECT` `pread` into pinned upload buffers and stages through an aligned host bounce buffer + `memcpy` when needed.
