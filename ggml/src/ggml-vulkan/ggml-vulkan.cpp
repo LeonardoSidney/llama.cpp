@@ -16022,7 +16022,10 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
         const ggml_tensor *bias = add->src[0] == mul ? add->src[1] : add->src[0];
 
         // mat-vec only
-        if (ggml_nrows(mul) != 1) {
+        const bool mat_vec_cols = mul->ne[2] == 1 && mul->ne[3] == 1 &&
+                                  mul->ne[1] <= (int64_t) std::min(ggml_vk_mul_mat_vec_max_cols(ctx->device), mul_mat_vec_add_fusion_max_cols) &&
+                                  ggml_are_same_stride(mul, add);
+        if (ggml_nrows(mul) != 1 && !mat_vec_cols) {
             return false;
         }
         // shaders assume the types match

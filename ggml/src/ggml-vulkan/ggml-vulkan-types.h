@@ -392,6 +392,7 @@ struct vk_queue {
 };
 
 static constexpr uint32_t mul_mat_vec_max_cols = 8;
+static constexpr uint32_t mul_mat_vec_add_fusion_max_cols = 5;
 
 static constexpr uint32_t p021_max_gqa_ratio = 8;
 
