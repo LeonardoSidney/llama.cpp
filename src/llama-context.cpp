@@ -363,6 +363,7 @@ llama_context::llama_context(
     cparams.auto_fhc           = true;
 
     // only the indexer models build this mask, skip the probe for the others
+    cparams.indexer_ranges   = false;
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
 
@@ -832,6 +833,10 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     }
 
     if (cparams.auto_ftkm) {
+        if (model.arch == LLM_ARCH_QWEN4EXP && cparams.n_seq_max == 1 && cparams.n_ubatch >= 8) {
+            cparams.indexer_ranges = true;
+            resolve({ LLM_FUSED_OP_INDEXER_RANGES, "indexer pool ranges", 8 }, cparams.indexer_ranges);
+        }
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;

@@ -900,6 +900,8 @@ struct vk_op_lightning_indexer_push_constants {
     uint32_t k_offset;
     uint32_t k_rows;
     float    weight;
+    uint32_t ranges;
+    uint32_t split_kpool;
 };
 
 static_assert(sizeof(vk_op_lightning_indexer_push_constants) <= 128);

@@ -9676,6 +9676,11 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
 }
 
+static bool ggml_vk_is_indexer_ranges(const ggml_tensor * op) {
+    const char * id = ggml_internal_op_id(op);
+    return id != nullptr && strcmp(id, "ggml_internal_indexer_ranges") == 0;
+}
+
 static bool ggml_vk_is_top_k_rows(const ggml_tensor * op) {
     const char * id = ggml_internal_op_id(op);
     return id != nullptr && strcmp(id, "ggml_internal_top_k_rows") == 0;
@@ -14382,7 +14387,7 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
 
-    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
+    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, GGML_OP_LIGHTNING_INDEXER);
     uint32_t bt = 8;
     if (ctx->device->architecture == vk_device_architecture::AMD_RDNA3 && dst->src[1]->type == GGML_TYPE_F32 && n_heads == 4 && n_tokens <= 4) {
         const uint32_t i = n_tokens <= 1 ? 0 : n_tokens <= 2 ? 1 : 2;
@@ -14419,6 +14424,8 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
         gather ? get_misalign_bytes(ctx, k) : 0u,
         gather ? (uint32_t) k->ne[1] : 0u,
         gather ? ggml_get_op_params_f32(w, 0) : 0.0f,
+        (uint32_t) (m->type == GGML_TYPE_I32),
+        (uint32_t) (gather && k->ne[0] == 32),
     };
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
@@ -17124,8 +17131,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
 
     case GGML_OP_CUSTOM:
-        GGML_ASSERT(ggml_vk_is_top_k_rows(node));
-        ggml_vk_top_k_rows(ctx, compute_ctx, node);
+        if (ggml_vk_is_indexer_ranges(node)) {
+            ggml_vk_lightning_indexer(ctx, compute_ctx, node);
+        } else {
+            GGML_ASSERT(ggml_vk_is_top_k_rows(node));
+            ggml_vk_top_k_rows(ctx, compute_ctx, node);
+        }
 
         break;
 
@@ -18492,8 +18503,9 @@ static bool ggml_vk_can_fuse_indexer_rows(ggml_backend_vk_context * ctx, const g
     const ggml_tensor * q    = graph->nodes[i + 3]->src[0];
 
     return q->ne[0] == 128 && q->ne[1] == 4 && q->ne[2] <= 4 && q->ne[3] == 1 &&
-           graph->nodes[i + 3]->ne[0] == rows->ne[0] && rows->type == GGML_TYPE_I32 &&
-           k->type == GGML_TYPE_Q8_0 && ggml_is_matrix(k) && k->ne[0] == 128 && k->ne[1] > 0 &&
+           (k->ne[0] == 128 || k->ne[0] == 32) && rows->type == GGML_TYPE_I32 &&
+           graph->nodes[i + 3]->ne[0]*(128/k->ne[0]) == rows->ne[0] &&
+           k->type == GGML_TYPE_Q8_0 && ggml_is_matrix(k) && k->ne[1] > 0 &&
            k->nb[0] == ggml_type_size(k->type) && k->nb[1] % k->nb[0] == 0 &&
            ggml_nbytes(k) <= UINT32_MAX - get_misalign_bytes(ctx, k) &&
            ggml_is_vector(rows) && ggml_is_contiguous(rows) && get_misalign_bytes(ctx, rows) == 0;
@@ -20949,42 +20961,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_GATED_LINEAR_ATTN:
             // the shader block size is hardcoded to head_size 64
             return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && op->src[0]->ne[0] == 64;
-        case GGML_OP_LIGHTNING_INDEXER:
-            {
-                const ggml_tensor * q = op->src[0];
-                const ggml_tensor * k = op->src[1];
-                const ggml_tensor * w = op->src[2];
-                const ggml_tensor * m = op->src[3];
-
-                // the q/w/m types and the shape relationships between q, k, w, m and dst
-                // are already asserted in ggml_lightning_indexer()
-                if (!ggml_vk_lightning_indexer_k_type_supported(k->type) || !ggml_vk_lightning_indexer_shmem_support(device)) {
-                    return false;
-                }
-
-                // the shader block size is hardcoded to head size 128
-                if (q->ne[0] != 128) {
-                    return false;
-                }
-
-                // the shader indexes the buffers by element stride, and is dispatched
-                // without allow_misalign
-                for (const ggml_tensor * t : {q, k, w, m, op}) {
-                    if (t->nb[0] != ggml_type_size(t->type) ||
-                        (vk_tensor_offset(t) + t->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
-                        return false;
-                    }
-                    // the strides get scaled down from bytes, so the division must be exact
-                    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
-                        if (t->nb[i] % ggml_type_size(t->type) != 0) {
-                            return false;
-                        }
-                    }
-                }
-                return true;
-            }
         case GGML_OP_CUSTOM:
-            {
+            if (!ggml_vk_is_indexer_ranges(op)) {
                 // Only the internal op ggml_internal_top_k_rows. Its builder checks the types, n_group and the grouped
                 // list size.
                 if (!ggml_vk_is_top_k_rows(op) || device->pipeline_top_k_rows[0] == nullptr) {
@@ -21013,6 +20991,53 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 return top_k->ne[0] <= vk_top_k_rows_max_top && (n_pick + 2) * vk_top_k_rows_max_top <= UINT32_MAX &&
                        op->ne[0] >= top_k->ne[0] * n_blk + n_extra &&
                        ggml_nrows(op) <= max_wg[0] && CEIL_DIV(op->ne[0], (int64_t)vk_top_k_rows_wg) <= max_wg[1];
+            }
+            {
+                const ggml_tensor * q = op->src[0];
+                const ggml_tensor * k = op->src[1];
+                const ggml_tensor * w = op->src[2];
+                const ggml_tensor * m = op->src[3];
+                if (!q || !k || !w || !m || q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 ||
+                    w->type != GGML_TYPE_F32 || m->type != GGML_TYPE_I32 || op->type != GGML_TYPE_F32 ||
+                    q->ne[3] != 1 || k->ne[0] != 128 || k->ne[1] != 1 || k->ne[3] != 1 ||
+                    !ggml_is_matrix(m) || m->ne[0] != 2 || m->ne[1] != q->ne[2] || !ggml_is_contiguous(m) ||
+                    !ggml_is_matrix(w) || w->ne[0] != q->ne[1] || w->ne[1] != q->ne[2] ||
+                    !ggml_is_matrix(op) || op->ne[0] != k->ne[2] || op->ne[1] != q->ne[2]) {
+                    return false;
+                }
+            }
+            [[fallthrough]];
+        case GGML_OP_LIGHTNING_INDEXER:
+            {
+                const ggml_tensor * q = op->src[0];
+                const ggml_tensor * k = op->src[1];
+                const ggml_tensor * w = op->src[2];
+                const ggml_tensor * m = op->src[3];
+
+                if (!ggml_vk_lightning_indexer_k_type_supported(k->type) || !ggml_vk_lightning_indexer_shmem_support(device)) {
+                    return false;
+                }
+
+                // the shader block size is hardcoded to head size 128
+                if (q->ne[0] != 128) {
+                    return false;
+                }
+
+                // the shader indexes the buffers by element stride, and is dispatched
+                // without allow_misalign
+                for (const ggml_tensor * t : {q, k, w, m, op}) {
+                    if (t->nb[0] != ggml_type_size(t->type) ||
+                        (vk_tensor_offset(t) + t->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
+                        return false;
+                    }
+                    // the strides get scaled down from bytes, so the division must be exact
+                    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+                        if (t->nb[i] % ggml_type_size(t->type) != 0) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
             }
         case GGML_OP_TOP_K_MASK:
             {
