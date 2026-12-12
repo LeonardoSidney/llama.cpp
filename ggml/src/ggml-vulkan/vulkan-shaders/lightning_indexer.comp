@@ -20,18 +20,20 @@ layout(constant_id = 1) const uint FaBlockBytesK = 4;
 // one workgroup scores a tile of BK keys against BT tokens: the keys are staged once,
 // the queries one head at a time, and each invocation owns one key for TPI tokens
 #define HEAD_SIZE 128
-#define WG_SIZE   256
 #define BK        64
-#define BT        8
-#define TS        (WG_SIZE / BK)
-#define TPI       (BT / TS)
-
-layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 2) const uint BT = 8;
+layout(constant_id = 4) const bool pooled = false;
+layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+#define WG_SIZE gl_WorkGroupSize.x
+#define TS (WG_SIZE / BK)
+#define TPI (BT == 8 ? 2u : 1u)
 
 layout(binding = 0) readonly buffer QBuf { float q[]; };
 layout(binding = 1) readonly buffer KBufF16 { float16_t k_f16[]; };
 layout(binding = 1) readonly buffer KBufF32 { float k_f32[]; };
 layout(binding = 1) readonly buffer KBufBF16 { uint16_t k_bf16[]; };
+// The pooled path has a constant head weight, so binding 2 holds the row indices.
+layout(binding = 2) readonly buffer RowsBuf { uint rows[]; };
 layout(binding = 2) readonly buffer WBuf { float weights[]; };
 layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
 layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
@@ -52,6 +54,9 @@ layout(push_constant) uniform PushConstants {
     uint m_nb3;
     uint d_nb1;
     uint d_nb3;
+    uint k_base;
+    uint k_rows;
+    float weight;
 };
 
 // the row padding keeps the keys of consecutive invocations in distinct banks
@@ -82,7 +87,8 @@ void main() {
 
         vec4 v = vec4(0.0);
         if (ik0 + r < n_kv) {
-            const uint k_offset = (ik0 + r) * k_nb2 + s * k_nb3;
+            const uint row = pooled ? min(rows[ik0 + r], k_rows - 1) : ik0 + r;
+            const uint k_offset = k_base + row * k_nb2 + s * k_nb3;
             const uint e = k_offset / k_elem_bytes + c4 * 4;
 
             if (FaTypeK == GGML_TYPE_F16) {
@@ -107,7 +113,7 @@ void main() {
         score[j] = 0.0;
     }
 
-    for (uint h = 0; h < n_heads; ++h) {
+    for (uint h = 0; h < (BT < 8 ? 4u : n_heads); ++h) {
         // the previous head is fully consumed and, on the first pass, the key tile is complete
         barrier();
 
@@ -126,10 +132,15 @@ void main() {
 
         if (tid < BT) {
             const uint t = t0 + tid;
-            w_tile[tid] = t < n_tokens ? weights[h + t * w_nb1 + s * w_nb3] : 0.0;
+            w_tile[tid] = pooled ? weight : (t < n_tokens ? weights[h + t * w_nb1 + s * w_nb3] : 0.0);
         }
 
         barrier();
+
+        // Extra lanes stage the quantized keys but have no query to score.
+        if (tl >= BT) {
+            continue;
+        }
 
         float qk[TPI];
         [[unroll]] for (uint j = 0; j < TPI; ++j) {
@@ -150,7 +161,7 @@ void main() {
     }
 
     const uint ik = ik0 + kl;
-    if (ik >= n_kv) {
+    if (ik >= n_kv || tl >= BT) {
         return;
     }
 
