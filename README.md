@@ -13,7 +13,7 @@ This fork includes custom performance optimizations targeting AMD RDNA3 (Vulkan)
   ```
 
   `ppN` is `-p N -n 0`, `tgN` is `-p 0 -n N`, `@ dD` is `-d D`, and the KV type named in an entry goes into `-ctk` / `-ctv`. Run each test in its own invocation: combining `-p` and `-n` at large depths re-creates the context near the VRAM limit and gives wrong `tg` numbers. Before and after runs are interleaved.
-- **`llama-server`** with MTP speculative decoding, the setup that uses every optimization below (~99 t/s on coding prompts):
+- **`llama-server`** with MTP speculative decoding, the Qwen3.8 test setup (~99 t/s on coding prompts):
 
   ```sh
   llama-server -m Qwen3.8-27B-UD-Q4_K_XL.gguf -dev Vulkan0 -ngl all -fa on -np 1 -c 163840 -ctk q8_0 -ctv q8_0 \
@@ -23,9 +23,34 @@ This fork includes custom performance optimizations targeting AMD RDNA3 (Vulkan)
 
   The `--spec-draft-vocab` numbers below were measured with `--spec-draft-n-max 3`.
 
-### Requirements for the Flash Attention paths
-- **Flash attention on** (`-fa on`) and the **same type for K and V** (`-ctk` = `-ctv`).
-- **No `kv_rows`**: the split-KV decode kernel and the quantized-KV flip prefill don't support the `kv_rows` input that upstream FA uses with a unified KV cache, so both fall back to the upstream kernels when it is present. `kv_rows` is only used when the KV cache is unified, so keep `kv_unified = false`: pass an explicit `--parallel N` (the default is 1) and leave `--kv-unified` unset. `--parallel -1` (auto) turns the unified cache on. To keep a unified cache and still use these paths, set `LLAMA_KV_ROWS_DISABLE=1`. The server log shows the active mode at startup: `load_model: initializing, n_slots = 1, n_ctx_slot = ..., kv_unified = 'false'`.
+### Runtime settings
+
+Set these variables in the shell that starts `llama-server`. Restart the server after changing them. No rebuild is needed.
+
+| Environment variable | Default | When to set it |
+| --- | --- | --- |
+| `LLAMA_ARG_SPEC_DRAFT_VOCAB` | `0` (full vocabulary) | Set to `98304` to limit the MTP draft vocabulary. This is equivalent to `--spec-draft-vocab 98304` or `spec-draft-vocab = 98304` in the model preset. Use only one of these settings. |
+| `GGML_VK_DISABLE_FA_DECODE_VEC` | Unset (automatic kernel selection) | Set to `1` to benchmark without the RDNA3 split-KV decode kernel. Any value, including `0`, disables it. Run `unset GGML_VK_DISABLE_FA_DECODE_VEC` to restore automatic selection. |
+| `LLAMA_QWEN4_SPLIT_KPOOL` | Enabled when supported | Set to `0` to disable indexer cache compaction. Leave unset or set to `1` to enable it. Requires `qwen4exp`, one sequence (`--parallel 1`), `q8_0` keys, 128 values per indexer head and four tokens per pool. Other configurations keep the standard layout. |
+
+Compatible Qwen4 presets use the compact layout automatically. To restore a slot saved with the previous standard layout, start the server with compaction disabled.
+
+```sh
+LLAMA_QWEN4_SPLIT_KPOOL=0 ./build/bin/llama-server --models-preset ../llama-cpp-models-presets.ini
+```
+
+Keep separate `--slot-save-path` directories for standard and compact slots. If you exported the variable, run `unset LLAMA_QWEN4_SPLIT_KPOOL` and restart the server to restore the default.
+
+### Requirements for the split-KV decode and quantized flip prefill kernels
+- Enable Flash Attention (`-fa on`) and use the same type for K and V (`-ctk` = `-ctv`).
+- Both kernels require attention without `kv_rows`. For the Qwen3.8 setup above, pass `--parallel 1` and leave `--kv-unified` unset. With a unified cache, `LLAMA_KV_ROWS_DISABLE=1` disables row lists.
+- **Qwen4 QSA** can use row lists even with a single sequence and a non-unified cache. Leave `LLAMA_KV_ROWS_DISABLE` unset to allow the Vulkan row-list path below.
+
+### Vulkan - Qwen4 sparse attention and indexer
+- **RDNA3 decode** specializes the Lightning Indexer for small batches and fuses `GET_ROWS` with `LIGHTNING_INDEXER` for compatible `q8_0` pooled keys at 1-4 tokens.
+- **Top-K row lists** let Flash Attention read selected KV cells directly. The Vulkan implementation adapts [llama.cpp PR #34421](https://github.com/ggml-org/llama.cpp/pull/34421). Look for `Flash Attention over K/V rows enabled` in the startup log.
+- **Compact causal masks** store the visible pool range as two integers per token for batches larger than four tokens on supported single-sequence configurations. Look for `indexer pool ranges enabled` in the startup log. Both row lists and range masks are selected automatically.
+- **Split pooled keys** store one 32-value `q8_0` block per pool member. On Qwen4-35B-A3B UD-Q5_K_XL with a 524288-token context and `q8_0` keys for both models, the main indexer cache shrank from 1360 to 850 MiB and the MTP indexer cache from 136 to 85 MiB, saving **561 MiB** total.
 
 ### Vulkan (RDNA3) - Flash Attention
 - **Quantized KV in 64-row coopmat1 flip prefill**: Dequantizes legacy quantized K/V (`q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`) to `f16` while staging tiles in LDS, with dedicated 8-value `q5_1` and packed-math `q8_0` decode paths (`pp2048 @ d32768`: 436 -> 571 t/s on RX 7900 XTX, Qwen3.5 27B Q4_K_M, `q5_1` KV). On RDNA3 this path also replaces upstream's separate dequant-to-`f16` pass for `q8_0` (Qwen3.8 27B UD-Q4_K_XL, `q8_0` KV: `pp512 @ d32768` 540.75 -> 596.66 t/s, `@ d65536` 405.72 -> 471.40 t/s).
@@ -37,7 +62,7 @@ This fork includes custom performance optimizations targeting AMD RDNA3 (Vulkan)
   - `q8_0` KV: 2 tokens 561.0 -> 511.4, 4 tokens 984.2 -> 897.6, 8 tokens 1910.9 -> 1724.2 (1 token 411.9 -> 407.0).
   - `q5_1` KV: 2 tokens 574.1 -> 531.4, 4 tokens 987.1 -> 901.8, 8 tokens 1925.9 -> 1757.5 (1 token 326.6 -> 319.1).
   - In the model (Qwen3.8 27B UD-Q4_K_XL, `q8_0` KV) this is about 1.4 ms per verify batch at 131k context: `pp4 @ d65536` 83.09 -> 85.74 t/s, `pp4 @ d131072` 71.38 -> 72.01 t/s (within run noise).
-- **Sparse FA handoff**: Skips the split-KV decode kernel when `n_kv_max` is at least 16x smaller than the KV length so the sparse gather path handles it. It is also skipped when the FA op reads `kv_rows` (unified KV cache), which it does not support.
+- **Sparse FA handoff**: Skips the split-KV decode kernel when `n_kv_max` is at least 16x smaller than the KV length so the sparse gather path handles it. It is also skipped when the FA op reads `kv_rows`, which it does not support.
 
 ### Vulkan (RDNA3) - Matrix Multiplication (MMQ)
 - **128x256 wide-N MMQ tile**: Enabled for `iq4_xs`, `q4_K`, `q5_K`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`, `iq4_nl`, `mxfp4`, `q3_K`, and `q6_K`. For `d/m` types (`q4_1`, `q5_1`, `q4_K`, `q5_K`), stages 2 K steps per barrier to keep LDS at 37 KB within the 64 KB limit (`pp512`: 784.39 -> 814.46 t/s, `pp2048`: 777.66 -> 806.52 t/s on Qwen3.8 27B UD-Q4_K_XL; `MUL_MAT n=512` up to +10.5% on `q3_K`).
@@ -46,7 +71,7 @@ This fork includes custom performance optimizations targeting AMD RDNA3 (Vulkan)
 - **Residual ADD fused into multi-token mat-vec**: Fuses `MUL_MAT` + `ADD` (and `MUL_MAT` + `ADD` + `ADD`) into the mat-vec shader for 2-5 tokens, the size of the MTP / speculative verify batches up to `--spec-draft-n-max 4`, so a verify batch dispatches 49 residual `ADD`s instead of 175. Fusion is capped at 5 tokens: at 8 the fused epilogue makes each mat-vec ~5% slower and `pp8` lost 1.1%. Qwen3.8 27B UD-Q4_K_XL, `q8_0` KV, interleaved runs: `pp2` 74.61 -> 74.89 t/s, `pp3` 109.34 -> 110.17 t/s, `pp4` 134.01 -> 135.37 t/s (mean of 3), `pp5` 150.21 -> 151.52 t/s (mean of 6), `pp8` unchanged (198.26 -> 198.54 t/s). No flag is needed, but the gain only shows with speculative decoding (`--spec-type draft-mtp` or ngram) and `--spec-draft-n-max` <= 4: plain generation runs 1 token at a time (already fused upstream) and prompt processing uses MMQ, not mat-vec.
 
 ### Speculative Decoding & Model Loading
-- **`--spec-draft-vocab N`**: Scores only vocab prefix `[0, N)` plus trailing special tokens in `qwen35` MTP draft steps using views of the existing LM head weight (zero extra memory; ~+8% t/s with `98304` on Qwen3.8 27B UD-Q4_K_XL, 77.2-79.3 -> 84.5-85.6 t/s).
+- **`--spec-draft-vocab N`**: Scores only vocab prefix `[0, N)` plus trailing special tokens in `qwen35` and `qwen4exp` MTP draft steps using views of the existing LM head weight (zero extra memory; ~+8% t/s with `98304` on Qwen3.8 27B UD-Q4_K_XL, 77.2-79.3 -> 84.5-85.6 t/s).
 - **Direct I/O bounce buffer**: Probes `O_DIRECT` `pread` into pinned upload buffers and stages through an aligned host bounce buffer + `memcpy` when needed.
 
 ---
