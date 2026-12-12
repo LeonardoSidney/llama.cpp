@@ -4905,7 +4905,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
         const size_t li_len  = device->fp16 ? lightning_indexer_f32_len  : lightning_indexer_f32_fp32_len;
         const char * li_data = device->fp16 ? lightning_indexer_f32_data : lightning_indexer_f32_fp32_data;
-        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), li_len, li_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), li_len, li_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), 8, 256, 0}, 1, true);
+        if (device->architecture == vk_device_architecture::AMD_RDNA3 && (k_type == GGML_TYPE_F32 || k_type == GGML_TYPE_Q8_0)) {
+            const uint32_t pooled = k_type == GGML_TYPE_Q8_0;
+            for (uint32_t i = 0; i < 3; ++i) {
+                const uint32_t bt = 1u << i;
+                const std::string decode_name = name + "_decode_" + std::to_string(bt);
+                ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_decode[pooled][i], decode_name.c_str(), li_len, li_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type), bt, pooled ? 256u : 64*bt, pooled}, 1, true);
+            }
+        }
     }
 
     {
@@ -13962,33 +13970,37 @@ void ggml_vk_gated_linear_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         pc, { (uint32_t)(n_seqs * n_heads), 1, 1 });
 }
 
-void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, const ggml_tensor * gather) {
     const ggml_tensor * q = dst->src[0];
-    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * k = gather ? gather->src[0] : dst->src[1];
     const ggml_tensor * w = dst->src[2];
     const ggml_tensor * m = dst->src[3];
 
-    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
-    GGML_ASSERT(pipeline != nullptr);
-
-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-
-    const uint32_t n_kv      = k->ne[2];
+    const uint32_t n_kv      = dst->ne[0];
     const uint32_t n_heads   = q->ne[1];
     const uint32_t n_tokens  = q->ne[2];
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
 
-    // one workgroup per tile of 64 keys and 8 tokens, see lightning_indexer.comp
+    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
+    uint32_t bt = 8;
+    if (ctx->device->architecture == vk_device_architecture::AMD_RDNA3 && dst->src[1]->type == GGML_TYPE_F32 && n_heads == 4 && n_tokens <= 4) {
+        const uint32_t i = n_tokens <= 1 ? 0 : n_tokens <= 2 ? 1 : 2;
+        pipeline = ctx->device->pipeline_lightning_indexer_decode[gather != nullptr][i];
+        bt = 1u << i;
+    }
+    GGML_ASSERT(pipeline != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
     const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
-    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, 8);
+    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, bt);
 
     // q, w and dst are f32 and m is f16, so their strides are passed in elements;
     // k may be quantized, so its strides stay in bytes
     const uint32_t q_nb1 = q->nb[1] / sizeof(float);
     const uint32_t q_nb2 = q->nb[2] / sizeof(float);
     const uint32_t q_nb3 = q->nb[3] / sizeof(float);
-    const uint32_t k_nb2 = k->nb[2];
+    const uint32_t k_nb2 = gather ? k->nb[1] : k->nb[2];
     const uint32_t k_nb3 = k->nb[3];
     const uint32_t w_nb1 = w->nb[1] / sizeof(float);
     const uint32_t w_nb3 = w->nb[3] / sizeof(float);
@@ -14004,10 +14016,13 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
         w_nb1, w_nb3,
         m_nb1, m_nb3,
         d_nb1, d_nb3,
+        gather ? get_misalign_bytes(ctx, k) : 0u,
+        gather ? (uint32_t) k->ne[1] : 0u,
+        gather ? ggml_get_op_params_f32(w, 0) : 0.0f,
     };
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-        {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst)},
+        {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k, gather != nullptr), ggml_vk_tensor_subbuffer(ctx, gather ? gather->src[1] : w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst)},
         pc, {n_tiles_kv, n_tiles_t, n_streams});
 }
 
@@ -16323,6 +16338,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     case GGML_OP_GET_ROWS:
         if (ctx->fused_topk_qsa) {
             ggml_vk_topk_qsa(ctx, compute_ctx, cgraph, node_idx);
+        } else if (ctx->num_additional_fused_ops) {
+            ggml_vk_lightning_indexer(ctx, compute_ctx, cgraph->nodes[node_idx + ctx->num_additional_fused_ops], node);
         } else {
             ggml_vk_get_rows(ctx, compute_ctx, src0, src1, node);
         }
@@ -18062,6 +18079,25 @@ static bool ggml_vk_match_ops(const struct ggml_cgraph * cgraph, int node_idx,
     return true;
 }
 
+static bool ggml_vk_can_fuse_indexer_rows(ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i) {
+    if (graph->nodes[i]->op != GGML_OP_GET_ROWS || ctx->device->architecture != vk_device_architecture::AMD_RDNA3 ||
+        !ggml_can_fuse_subgraph(graph, i, indexer_rows_pattern, { i + 3 }) ||
+        !ggml_check_edges(graph, i, { { 1, 0, 0 }, { 3, 1, 1 }, { 3, 2, 2 } })) {
+        return false;
+    }
+
+    const ggml_tensor * k    = graph->nodes[i]->src[0];
+    const ggml_tensor * rows = graph->nodes[i]->src[1];
+    const ggml_tensor * q    = graph->nodes[i + 3]->src[0];
+
+    return q->ne[0] == 128 && q->ne[1] == 4 && q->ne[2] <= 4 && q->ne[3] == 1 &&
+           graph->nodes[i + 3]->ne[0] == rows->ne[0] && rows->type == GGML_TYPE_I32 &&
+           k->type == GGML_TYPE_Q8_0 && ggml_is_matrix(k) && k->ne[0] == 128 && k->ne[1] > 0 &&
+           k->nb[0] == ggml_type_size(k->type) && k->nb[1] % k->nb[0] == 0 &&
+           ggml_nbytes(k) <= UINT32_MAX - get_misalign_bytes(ctx, k) &&
+           ggml_is_vector(rows) && ggml_is_contiguous(rows) && get_misalign_bytes(ctx, rows) == 0;
+}
+
 bool ggml_vk_can_fuse_topk_qsa(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     if (ctx->device->disable_fusion || !ctx->device->pipeline_topk_radix_qsa) {
         return false;
@@ -18923,6 +18959,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 // with a data dependency on that register. The overlap check still
                 // rejects partial overlaps (different base or size).
                 std::fill_n(op_srcs_fused_elementwise, 5, true);
+            } else if (ggml_vk_can_fuse_indexer_rows(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = indexer_rows_pattern.size() - 1;
+                fusion_string = "GET_ROWS_LIGHTNING_INDEXER";
+                std::fill_n(op_srcs_fused_elementwise, indexer_rows_pattern.size(), false);
             } else if (ggml_vk_can_fuse_topk_qsa(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = topk_qsa_pattern.size() - 1;
                 ctx->fused_topk_qsa = true;
@@ -19274,6 +19314,12 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             }
         };
 
+        auto const &match_indexer_rows = [&](int start) {
+            return graph->nodes[start]->op == GGML_OP_GET_ROWS &&
+                   ctx->device->architecture == vk_device_architecture::AMD_RDNA3 && !ctx->device->disable_fusion &&
+                   match_pattern(indexer_rows_pattern, start) && graph->nodes[start + 3]->ne[1] <= 4;
+        };
+
         auto const &keep_pattern = [&](const std::initializer_list<ggml_op> &pattern) -> bool {
             if (match_pattern(pattern, first_unused)) {
                 keep_nodes((int) pattern.size());
@@ -19329,6 +19375,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             continue;
         }
         if (keep_pattern(snake_pattern)) {
+            continue;
+        }
+        if (match_indexer_rows(first_unused)) {
+            add_pattern_alloc_deps(indexer_rows_pattern, first_unused + (int) indexer_rows_pattern.size() - 1);
+            keep_pattern(indexer_rows_pattern);
             continue;
         }
         if (keep_pattern(topk_qsa_pattern)) {
@@ -19421,6 +19472,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(topk_moe_late_softmax, j) ||
                 match_pattern(snake_pattern, j) ||
                 in_qsa_pattern(j) ||
+                match_indexer_rows(j) ||
+                (j >= 2 && graph->nodes[j]->op == GGML_OP_FILL && match_indexer_rows(j - 2)) ||
                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||
                 match_pattern(rms_norm_mul_add_pattern, j) ||
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||

@@ -865,9 +865,12 @@ struct test_lightning_indexer : public test_case {
 
     const ggml_type type_K;
     const int pad;
+    const bool pooled;
+
+    bool run_whole_graph() override { return pooled; }
 
     std::string vars() override {
-        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K) + (pad ? ",pad=" + std::to_string(pad) : "");
+        return VARS_TO_STR8(hsk, nh, kv, nb, ns, nm, type_K, pooled) + (pad ? ",pad=" + std::to_string(pad) : "");
     }
 
     double max_nmse_err() override {
@@ -897,8 +900,8 @@ struct test_lightning_indexer : public test_case {
         return ((2 * hsk + 2) * nh + 1) * kv * nb * ns;
     }
 
-    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16, int pad = 0)
-        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), pad(pad) {}
+    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16, int pad = 0, bool pooled = false)
+        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), pad(pad), pooled(pooled) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk + pad, nh, nb, ns);
@@ -909,20 +912,35 @@ struct test_lightning_indexer : public test_case {
         }
         ggml_set_name(q, "q");
 
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_K, hsk + pad, 1, kv, ns);
-        ggml_set_param(k);
-        if (pad) {
-            ggml_set_name(k, "k_base");
-            k = ggml_view_4d(ctx, k, hsk, 1, kv, ns, k->nb[1], k->nb[2], k->nb[3], pad * ggml_type_size(type_K));
+        ggml_tensor * k;
+        if (pooled) {
+            ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_K, 2*hsk, 4*kv);
+            ggml_tensor * rows  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv);
+            ggml_set_name(rows, "pool_cells");
+            k = ggml_view_2d(ctx, cache, hsk, 4*kv, cache->nb[1], ggml_row_size(type_K, hsk));
+            k = ggml_reshape_3d(ctx, ggml_get_rows(ctx, k, rows), hsk, 1, kv);
+        } else {
+            k = ggml_new_tensor_4d(ctx, type_K, hsk + pad, 1, kv, ns);
+            ggml_set_param(k);
+            if (pad) {
+                ggml_set_name(k, "k_base");
+                k = ggml_view_4d(ctx, k, hsk, 1, kv, ns, k->nb[1], k->nb[2], k->nb[3], pad * ggml_type_size(type_K));
+            }
         }
         ggml_set_name(k, "k");
 
         ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, ns);
-        ggml_set_param(w);
+        if (pooled) {
+            w = ggml_fill(ctx, w, 1.0f/sqrtf((float) hsk));
+        } else {
+            ggml_set_param(w);
+        }
         ggml_set_name(w, "w");
 
         ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nm);
-        ggml_set_param(m);
+        if (!pooled) {
+            ggml_set_param(m);
+        }
         ggml_set_name(m, "m");
 
         ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
@@ -935,6 +953,12 @@ struct test_lightning_indexer : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "m") == 0) {
                 init_tensor_kq_mask(t);
+            } else if (strcmp(t->name, "pool_cells") == 0) {
+                std::vector<int32_t> rows(kv);
+                for (int64_t i = 0; i < kv; ++i) {
+                    rows[i] = 4*(kv - i) - 1;
+                }
+                ggml_backend_tensor_set(t, rows.data(), 0, ggml_nbytes(t));
             } else {
                 init_tensor_uniform(t);
             }
@@ -2103,6 +2127,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_flash_attn_ext_large_logits(128, 128,  4, {4, 1}, 1024, 75, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
     // lightning_indexer
+    for (int bs : { 1, 2, 3, 4, 5 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 129, bs, 1, 1, GGML_TYPE_F32));
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 129, bs, 1, 1, GGML_TYPE_Q8_0, 0, true));
+    }
     for (int kv : { 256 }) {
         for (int bs : { 1, 512 }) {
             for (int nh : { 4, 16, 32, 64 }) {
@@ -2370,6 +2398,9 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
 
     // lightning_indexer
+    for (int bs : { 2, 3, 4 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 65536, bs, 1, 1, GGML_TYPE_F32));
+    }
     for (int kv : { 256, 4096, 65536 }) {
         for (int bs : { 1, 512, 2048 }) {
             for (int nh : { 4, 16, 32, 64 }) {
