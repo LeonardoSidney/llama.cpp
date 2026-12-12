@@ -1939,6 +1939,44 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     return res;
 }
 
+ggml_tensor * llm_graph_context::build_mtp_draft_lm_head(
+          ggml_tensor * w,
+          ggml_tensor * cur) const {
+    const int64_t n_vocab     = w->ne[1];
+    const int64_t n_head_rows = cparams.n_vocab_draft;
+    const bool    scaled      = get_weight_scale(w) != nullptr || get_input_scale(w) != nullptr;
+
+    // the special tokens are at the end of the vocab
+    int64_t tail_start = std::min<int64_t>(n_vocab, model.vocab.n_tokens());
+    while (tail_start > 0 && !(model.vocab.token_get_attr((llama_token) (tail_start - 1)) & LLAMA_TOKEN_ATTR_NORMAL)) {
+        --tail_start;
+    }
+
+    if (n_head_rows == 0 || n_head_rows >= tail_start || scaled || !loras->empty()) {
+        return build_lora_mm(w, cur);
+    }
+
+    ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+
+    ggml_tensor * w_head = ggml_view_2d(ctx0, w, w->ne[0], n_head_rows, w->nb[1], 0);
+    ggml_tensor * logits_head = ggml_mul_mat(ctx0, w_head, cur_mm);
+    prec_policy.apply(logits_head, w);
+
+    ggml_tensor * gap = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, tail_start - n_head_rows, cur->ne[1]);
+    gap = ggml_fill(ctx0, gap, -INFINITY);
+
+    ggml_tensor * logits = ggml_concat(ctx0, logits_head, gap, 0);
+    if (tail_start < n_vocab) {
+        ggml_tensor * w_tail = ggml_view_2d(ctx0, w, w->ne[0], n_vocab - tail_start, w->nb[1], tail_start * w->nb[1]);
+        ggml_tensor * logits_tail = ggml_mul_mat(ctx0, w_tail, cur_mm);
+        prec_policy.apply(logits_tail, w);
+        logits = ggml_concat(ctx0, logits, logits_tail, 0);
+    }
+    cb(logits, "mtp_draft_lm_head", -1);
+
+    return logits;
+}
+
 llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
           ggml_tensor * cur) const {
     llm_graph_amax_src1 result = {
