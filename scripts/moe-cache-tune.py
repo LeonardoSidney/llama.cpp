@@ -526,10 +526,12 @@ def run_server(cmd, out, mib, share, n_predict, seed, label, warm):
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         args = cmd + ["--host", "127.0.0.1", "--port", str(port), "-lv", "4", "--moe-cache-mib", str(mib), "--moe-cache-cpu-share", str(share)]
+        # Calibrate with the same ClassLRU policy that replay() simulates.
+        env = dict(os.environ, LLAMA_MOE_CACHE_TRACE=base + ".trace", LLAMA_MOE_CACHE_ADAPTIVE="0")
         timings: list = []
         for attempt in range(2):
             with open(base + ".log", "w") as log:
-                proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, LLAMA_MOE_CACHE_TRACE=base + ".trace"),
+                proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=env,
                                         creationflags=NEW_GROUP)
             try:
                 while True:
