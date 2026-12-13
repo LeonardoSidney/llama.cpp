@@ -23,6 +23,7 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -524,7 +525,7 @@ static size_t llama_moe_cache_mem_available() {
 #endif
 }
 
-// reads host experts from the mmap'd model files with O_DIRECT into a ring of pinned slots, and uploads each slot as soon as its read is done
+// Fill a ring of pinned slots from mmap or direct I/O and upload each slot as soon as it is ready.
 // when the model does not fit in RAM, an upload from mmap reads the missing pages one fault at a time, and faults from more threads wait on the page cache lock of the file
 struct moe_cache_reader {
     struct range {
@@ -582,7 +583,7 @@ struct moe_cache_reader {
     std::vector<file> files;
     std::unordered_map<ggml_backend_t, stage> stages;
     bool   ok    = true; // false after a failed read, then the uploads read through mmap
-    size_t bytes = 0;    // read with direct I/O
+    size_t bytes = 0;    // uploaded from pinned slots
 
     // the workers read pieces[n_taken, n_ready), the calling thread uploads them in order
     std::vector<std::thread> workers;
@@ -594,6 +595,30 @@ struct moe_cache_reader {
     size_t n_ready = 0;
     size_t n_taken = 0;
     bool   stop    = false;
+
+    moe_cache_reader() = default;
+
+    bool from_mmap() const { return files.empty(); }
+
+    void add_slots(ggml_backend_t backend, uint8_t * base, size_t count) {
+        auto & slots = stages[backend].slots;
+        slots.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            slots.push_back({ base + i*slot_size, ggml_backend_event_new(ggml_backend_get_device(backend)), false });
+        }
+    }
+
+    bool start_mmap_workers() {
+        try {
+            for (int i = 0; i < 4; ++i) {
+                workers.emplace_back([this] { worker(); });
+            }
+        } catch (const std::system_error & e) {
+            LLAMA_LOG_WARN("%s: failed to start MoE upload workers (%s), using serial staging\n", __func__, e.what());
+            return false;
+        }
+        return true;
+    }
 
     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
@@ -649,11 +674,8 @@ struct moe_cache_reader {
                 LLAMA_LOG_WARN("%s: no pinned buffer for %s, its experts are read through mmap\n", __func__, ggml_backend_name(backend));
                 continue;
             }
-            stage & st = stages[backend];
-            st.buf = std::move(buf);
-            for (int32_t i = 0; i < n_slots; ++i) {
-                st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
-            }
+            stages[backend].buf = std::move(buf);
+            add_slots(backend, base, n_slots);
         }
         for (int32_t i = 0; i < n_threads; ++i) {
             workers.emplace_back([this] { worker(); });
@@ -759,14 +781,19 @@ struct moe_cache_reader {
             const size_t i = n_taken++;
             const piece p = pieces[i];
             lock.unlock();
-            const bool res = read_piece(p);
+            bool res = true;
+            if (from_mmap()) {
+                memcpy(p.buf, p.src, p.n);
+            } else {
+                res = read_piece(p);
+            }
             lock.lock();
             state[i] = res ? 1 : 2;
             cv_done.notify_all();
         }
     }
 
-    // the ranges outside of the mappings with direct I/O are uploaded from their source
+    // In direct I/O mode, upload ranges outside the file mappings from their source.
     void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
         const auto it = stages.find(backend);
         if (!ok || it == stages.end()) {
@@ -780,6 +807,14 @@ struct moe_cache_reader {
         // the workers are idle between uploads
         pieces.clear();
         for (const range & r : ranges) {
+            if (from_mmap()) {
+                for (size_t done = 0; done < r.size; ) {
+                    const size_t n = std::min(r.size - done, slot_size);
+                    pieces.push_back({ {}, 0, 0, 0, 0, nullptr, r.dst, r.offs + done, r.src + done, 0, n });
+                    done += n;
+                }
+                continue;
+            }
             const file * f = find(r.src, r.size);
             if (f == nullptr) {
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
@@ -1646,6 +1681,11 @@ struct llama_moe_cache::impl {
                             d.staging = std::move(buf);
                         }
                     }
+
+                    const char * pipeline = getenv("LLAMA_MOE_CACHE_VK_PIPELINE");
+                    if (!pipeline || strcmp(pipeline, "0") != 0) {
+                        init_mmap_uploads();
+                    }
                 }
             }
         }
@@ -1684,6 +1724,28 @@ struct llama_moe_cache::impl {
             }
         }
 
+    }
+
+    void init_mmap_uploads() {
+        for (device & d : devices) {
+            if (!d.staging) {
+                continue;
+            }
+            if (!reader) {
+                reader = std::make_unique<moe_cache_reader>();
+                if (!reader->start_mmap_workers()) {
+                    reader.reset();
+                    return;
+                }
+            }
+            // The device owns this buffer. Keep the first slot for maps and scales copied by the calling thread.
+            const size_t stride = moe_cache_reader::slot_size;
+            const size_t count = ggml_backend_buffer_get_size(d.staging.get())/stride - 1;
+            auto * base = (uint8_t *) ggml_backend_buffer_get_base(d.staging.get());
+            reader->add_slots(d.backend, base + stride, count);
+            LLAMA_LOG_INFO("%s: %s MoE upload pipeline, %zu workers, %zu slots of %zu MiB\n", __func__,
+                    ggml_backend_name(d.backend), reader->workers.size(), count, stride/1024/1024);
+        }
     }
 
     // the device that caches layer il
@@ -2543,6 +2605,9 @@ struct llama_moe_cache::impl {
         // The wait for the expert IDs above also completes the previous layer's uploads on this device.
         auto * staging = devices[g.id].staging.get();
         size_t remaining = staging ? ggml_backend_buffer_get_size(staging) : 0;
+        if (staging && reader) {
+            remaining = moe_cache_reader::slot_size;
+        }
         auto * ptr = staging ? (uint8_t *) ggml_backend_buffer_get_base(staging) : nullptr;
         auto stage = [&](const void * data, size_t size) -> const void * {
             const size_t padded = GGML_PAD(size, 4);
@@ -2917,7 +2982,9 @@ struct llama_moe_cache::impl {
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
-        if (reader) {
+        if (reader && reader->from_mmap()) {
+            LLAMA_LOG_INFO("llama_moe_cache: Vulkan pipeline: %.2f MiB staged\n", reader->bytes/1024.0/1024.0);
+        } else if (reader) {
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
         }
         for (const device & d : devices) {
@@ -3270,7 +3337,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
     if (pimpl->hp.buf) {
         res[ggml_backend_buffer_get_type(pimpl->hp.buf.get())] += pimpl->hp.size;
     }
-    if (pimpl->reader) {
+    if (pimpl->reader && !pimpl->reader->from_mmap()) {
         for (const auto & [backend, st] : pimpl->reader->stages) {
             res[ggml_backend_buffer_get_type(st.buf.get())] += ggml_backend_buffer_get_size(st.buf.get());
         }
