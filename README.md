@@ -2,6 +2,8 @@
 
 This fork optimizes Vulkan on AMD RDNA3, speculative decoding and model loading.
 
+**Qwen4-35B-A3B UD-Q6_K_XL on RX 7900 XTX** is the current Qwen4 benchmark preset. With a 409600-token window, 9216 MiB of MoE cache and MTP, [Phase 8](#qwen4-benchmarks---phase-8) measured **1464.69 t/s prefill** and **65.31 t/s generation** on a 32571-token prompt.
+
 **Qwen4-35B-A3B UD-Q5_K_XL on RX 7900 XTX**. With MTP, a 32571-token prompt and 8192 MiB of MoE cache, parallel uploads increased prefill from 1369.62 to **1500.51 t/s (+9.6%)** and generation from 63.76 to **66.60 t/s (+4.5%)**. See the [Phase 5 results](#qwen4-benchmarks---phase-5) and earlier benchmarks for the [indexer](#qwen4-benchmarks---phase-3) and [batched uploads](#qwen4-benchmarks---phase-4).
 
 ### Test setup
@@ -34,6 +36,7 @@ Set these variables in the shell that starts `llama-server`. Restart the server 
 | `LLAMA_ARG_SPEC_DRAFT_VOCAB` | `0` (full vocabulary) | Set to `98304` to limit the MTP draft vocabulary. This is equivalent to `--spec-draft-vocab 98304` or `spec-draft-vocab = 98304` in the model preset. Use only one of these settings. |
 | `GGML_VK_DISABLE_FA_DECODE_VEC` | Unset (automatic kernel selection) | Set to `1` to benchmark without the RDNA3 split-KV decode kernel. Any value, including `0`, disables it. Run `unset GGML_VK_DISABLE_FA_DECODE_VEC` to restore automatic selection. |
 | `GGML_VK_INDEXER_TOPK` | Enabled on compatible RDNA3 devices | Set to `0` to run the range-masked indexer and Top-K separately. This switch is independent of the adaptive MoE cache. |
+| `GGML_VK_TOP_K_ROWS_FUSION` | Enabled on compatible RDNA3 devices | Set to `0` to build the Top-K Rows index list and F16 attention mask separately. |
 | `LLAMA_MOE_CACHE_VK_STAGING` | Enabled when supported | Set to `0` to disable the Vulkan MoE upload buffer. Unset it and restart the server to restore automatic selection. |
 | `LLAMA_MOE_CACHE_VK_PIPELINE` | Enabled when Vulkan MoE staging is active | Set to `0` to use Phase 4 staging without the parallel upload queue. Disabling `LLAMA_MOE_CACHE_VK_STAGING` also disables the queue. |
 | `LLAMA_MOE_CACHE_ADAPTIVE` | Disabled | Set to `1` to enable experimental adaptive warmup for Qwen4 Vulkan host lookups with zero CPU share. All other values keep the original ClassLRU policy. |
@@ -207,6 +210,37 @@ Median peak device VRAM with MTP fell from 22265 to 21804 MiB (**461 MiB less**)
 | 8192 | 4096 | 5576.31 | 5332.23 | -4.38% |
 | 32768 | 128 | 912.20 | 909.93 | -0.25% |
 | 131072 | 128 | 3385.94 | 3405.03 | +0.56% |
+
+#### Qwen4 benchmarks - Phase 8
+
+**Top-K Rows fusion** writes the I32 cell list and the F16 attention mask in one Vulkan dispatch. Decode ranks the picks once. Grouped prefill builds the visibility bits once per group. The Vulkan profiler reports `TOP_K_ROWS_MASK` when two adjacent operations share inputs, KV length, group size and output width, with a contiguous F16 mask. Other cases use the separate shaders.
+
+The RX 7900 XTX ran Qwen4-35B-A3B UD-Q6_K_XL with a 409600-token window, Q8_0 K/V, Flash Attention, one slot, batch and microbatch 4096, 40 CPU MoE layers and 9216 MiB of MoE cache. Phase 6 was off and Phase 7 was on. Each run started the same server binary with `GGML_VK_TOP_K_ROWS_FUSION=0` (off) or the variable unset (on). After warmup the server processed a 32571-token coding prompt without cache reuse and generated 256 tokens with seed 42. The full 400K window was not tested. MTP used probabilistic sampling with up to two drafts and a 98304-token draft vocabulary.
+
+| Fusion | MTP | Run | Prefill (t/s) | Generation (t/s) | Peak device VRAM (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Off | On | 1 | 1466.55 | 65.78 | 21748 |
+| Off | On | 2 | 1467.21 | 65.30 | 21742 |
+| Off | On | 3 | 1463.13 | 65.33 | 21182 |
+| On | On | 1 | 1464.69 | 63.91 | 21754 |
+| On | On | 2 | 1466.25 | 65.95 | 21754 |
+| On | On | 3 | 1463.66 | 65.31 | 21197 |
+| Off | Off | 1 | 1557.75 | 45.23 | 18694 |
+| On | Off | 1 | 1563.12 | 45.20 | 18680 |
+
+- **With MTP (median of three runs per setting)** prefill 1466.55 -> 1464.69 t/s (-0.13%), generation 65.33 -> 65.31 t/s (-0.04%), peak VRAM 21742 -> 21754 MiB (+12 MiB).
+- **Without MTP (one run per setting)** prefill 1557.75 -> 1563.12 t/s (+0.34%), generation 45.23 -> 45.20 t/s (-0.08%), peak VRAM 18694 -> 18680 MiB (-14 MiB).
+
+Output hashes matched within each mode. Each MTP run accepted 151 of 208 drafts. The initial Vulkan compute buffers with MTP stayed at 1119.78 MiB for the main model and 912.87 MiB for MTP. Peak VRAM includes all device users, sampled every 100 ms after startup. The isolated operation ran faster, especially for grouped prefill. The server measurements show no clear throughput or VRAM improvement at this prompt length.
+
+**Isolated Vulkan timings** measure the pair of outputs together, including graph submission. Synthetic inputs used 8192 pools of four cells, 512 picks per query and three extra cells. Each entry is the median of three runs after four warmup evaluations, with 1000 evaluations per run for single-row groups and 32 for groups of eight. Both output hashes matched across settings.
+
+| Queries | Group size | Off (us) | On (us) | Latency change |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 47.97 | 47.06 | -1.90% |
+| 3 | 1 | 47.82 | 47.05 | -1.60% |
+| 512 | 8 | 352.02 | 224.52 | -36.22% |
+| 4096 | 8 | 1216.39 | 869.93 | -28.48% |
 
 ### Speculative Decoding & Model Loading
 - **`--spec-draft-vocab N`**: Scores only vocab prefix `[0, N)` plus trailing special tokens in `qwen35` and `qwen4exp` MTP draft steps using views of the existing LM head weight (zero extra memory; ~+8% t/s with `98304` on Qwen3.8 27B UD-Q4_K_XL, 77.2-79.3 -> 84.5-85.6 t/s).

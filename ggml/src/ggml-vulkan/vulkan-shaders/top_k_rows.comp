@@ -39,6 +39,7 @@ layout(push_constant) uniform parameter
     uint b_offset;
     uint e_offset;
     uint d_offset;
+    uint mask_offset;
 };
 
 layout(binding = 0, std430) readonly buffer K { int data_k[]; };
@@ -48,6 +49,14 @@ layout(binding = 3, std430) readonly buffer E { int data_e[]; };
 layout(binding = 4, std430) writeonly buffer D { OUT_TYPE data_d[]; };
 // grouped path: for each pick, the rows of the group in which it is live (one bit per row)
 layout(binding = 5, std430) coherent buffer R { uint data_r[]; };
+
+#ifdef FUSED_MASK
+layout(binding = 6, std430) writeonly buffer Mask { uint16_t data_mask[]; };
+
+void store_mask(const uint row, const uint col, const bool keep) {
+    data_mask[mask_offset + row*n_res + col] = uint16_t(keep ? 0u : 0xFC00u);
+}
+#endif
 
 // the sort keys of the row's picks, padded to a multiple of 4 with keys that sort last
 shared uvec4 sh_keys[MAX_TOP/4];
@@ -144,6 +153,9 @@ void ungrouped() {
     c = valid_cell(c);
 
     store(d_offset + i1*nbd1 + i2*nbd2 + i3*nbd3 + d, c, c >= 0);
+#ifdef FUSED_MASK
+    store_mask(ir, d, c >= 0);
+#endif
 }
 
 // the list stores the cell once, the mask stores each row's visibility of it
@@ -151,9 +163,15 @@ void emit(const uint g, const uint i2, const uint i3, const uint e, int c, const
     c = valid_cell(c);
 #if IS_LIST
     store(d_offset + g*nbd1 + i2*nbd2 + i3*nbd3 + e, c, false);
-#else
+#endif
+#if !IS_LIST || defined(FUSED_MASK)
     for (uint j = 0; j < n_group; ++j) {
-        store(d_offset + (g*n_group + j)*nbd1 + i2*nbd2 + i3*nbd3 + e, c, c >= 0 && ((rows >> j) & 1u) != 0);
+        const bool keep = c >= 0 && ((rows >> j) & 1u) != 0;
+#ifdef FUSED_MASK
+        store_mask(gl_WorkGroupID.x*n_group + j, e, keep);
+#else
+        store(d_offset + (g*n_group + j)*nbd1 + i2*nbd2 + i3*nbd3 + e, c, keep);
+#endif
     }
 #endif
 }
