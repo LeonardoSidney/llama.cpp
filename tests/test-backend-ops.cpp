@@ -14738,6 +14738,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (int64_t n : {1, 2, 3, 4}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 9, 8, true,  512, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 9, 8, false, 2048, n, 512));
+    }
+
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F8_E4M3}) {
         for (int64_t n : {1, 9}) {
             test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 4, 2, false, 32, n, 32, 0, false, true, 3));

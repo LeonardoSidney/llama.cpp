@@ -3802,6 +3802,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q4_K], "mul_mat_vec_id_q4_k_f32",       arr_dmmv_id_q4_k_f32_f32_len[reduc16],    arr_dmmv_id_q4_k_f32_f32_data[reduc16],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q5_K], "mul_mat_vec_id_q5_k_f32",       arr_dmmv_id_q5_k_f32_f32_len[reduc16],    arr_dmmv_id_q5_k_f32_f32_data[reduc16],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_Q6_K], "mul_mat_vec_id_q6_k_f32",       arr_dmmv_id_q6_k_f32_f32_len[reduc16],    arr_dmmv_id_q6_k_f32_f32_data[reduc16],    "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
+        if (w == DMMV_WG_SIZE_SUBGROUP && device->architecture == AMD_RDNA3 && use_subgroups16 &&
+            device->subgroup_size_control && device->subgroup_min_size <= 32 && device->subgroup_size == 64) {
+            const char * enable = getenv("GGML_VK_Q6_K_MOE");
+            if (!enable || strcmp(enable, "0") != 0) {
+                const auto create_q6_id = [&](vk_pipeline & pipeline, const char * name, uint32_t k, uint32_t lanes, uint32_t rows) {
+                    ggml_vk_create_pipeline(device, pipeline, name, arr_dmmv_id_q6_k_f32_f32_len[reduc16], arr_dmmv_id_q6_k_f32_f32_data[reduc16],
+                            "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rows, 1, 1}, {lanes, rows, 1, k}, 1, true, true, lanes);
+                };
+                // Each Q6_K block uses 16 lanes. Two blocks fill a wave32 and eight fill two wave64 iterations.
+                create_q6_id(device->pipeline_q6_k_id_512, "mul_mat_vec_id_q6_k_f32_512", 512, 32, 4);
+                create_q6_id(device->pipeline_q6_k_id_2048, "mul_mat_vec_id_q6_k_f32_2048", 2048, 64, 8);
+            }
+        }
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_TQ1_0], "mul_mat_vec_id_tq1_0_f32",     arr_dmmv_id_tq1_0_f32_f32_len[reduc16],   arr_dmmv_id_tq1_0_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_TQ2_0], "mul_mat_vec_id_tq2_0_f32",     arr_dmmv_id_tq2_0_f32_f32_len[reduc16],   arr_dmmv_id_tq2_0_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1}, {wg_size_subgroup16, rm_kq}, 1, true, use_subgroups16, force_subgroup_size16);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_f32[w][GGML_TYPE_IQ1_S],   "mul_mat_vec_id_iq1_s_f32",   arr_dmmv_id_iq1_s_f32_f32_len[reduc16],   arr_dmmv_id_iq1_s_f32_f32_data[reduc16],   "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, 1, true, use_subgroups16, force_subgroup_size16);
@@ -9386,7 +9399,16 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     }
 
     // Check for mmq first
-    vk_pipeline dmmv = quantize_y ? ggml_vk_get_dequantize_mul_mat_vec_id(ctx, src0->type, GGML_TYPE_Q8_1, ne20, ne00) : nullptr;
+    vk_pipeline dmmv = nullptr;
+    if (quantize_y) {
+        dmmv = ggml_vk_get_dequantize_mul_mat_vec_id(ctx, src0->type, GGML_TYPE_Q8_1, ne20, ne00);
+    } else if (src0->type == GGML_TYPE_Q6_K && src1->type == GGML_TYPE_F32 && nei0 == 8) {
+        if (ne00 == 512 && ne20 == 2048) {
+            dmmv = ctx->device->pipeline_q6_k_id_512;
+        } else if (ne00 == 2048 && ne20 == 512 && nei1 > 1) {
+            dmmv = ctx->device->pipeline_q6_k_id_2048;
+        }
+    }
     vk_pipeline to_q8_1 = nullptr;
 
     if (dmmv == nullptr) {
