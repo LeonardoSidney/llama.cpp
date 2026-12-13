@@ -2,7 +2,7 @@
 
 This fork optimizes Vulkan on AMD RDNA3, speculative decoding and model loading.
 
-**Qwen4-35B-A3B UD-Q6_K_XL on RX 7900 XTX** is the current Qwen4 benchmark preset. With a 409600-token window, 11264 MiB of MoE cache and MTP, [Phase 9](#qwen4-benchmarks---phase-9) measured **1470.65 t/s prefill** and **72.02 t/s generation** on a 32571-token prompt.
+**Qwen4-35B-A3B UD-Q6_K_XL on RX 7900 XTX** is the current Qwen4 benchmark preset. With a 409600-token window, 11264 MiB of MoE cache and MTP, [Phase 10](#qwen4-benchmarks---phase-10) measured **1471.62 t/s prefill** and **73.66 t/s generation** on a 32571-token prompt.
 
 **Qwen4-35B-A3B UD-Q5_K_XL on RX 7900 XTX**. With MTP, a 32571-token prompt and 8192 MiB of MoE cache, parallel uploads increased prefill from 1369.62 to **1500.51 t/s (+9.6%)** and generation from 63.76 to **66.60 t/s (+4.5%)**. See the [Phase 5 results](#qwen4-benchmarks---phase-5) and earlier benchmarks for the [indexer](#qwen4-benchmarks---phase-3) and [batched uploads](#qwen4-benchmarks---phase-4).
 
@@ -40,6 +40,8 @@ Set these variables in the shell that starts `llama-server`. Restart the server 
 | `GGML_VK_TOP_K_ROWS_FUSION` | Enabled on compatible RDNA3 devices | Set to `0` to build the Top-K Rows index list and F16 attention mask separately. |
 | `LLAMA_MOE_CACHE_VK_STAGING` | Enabled when supported | Set to `0` to disable the Vulkan MoE upload buffer. Unset it and restart the server to restore automatic selection. |
 | `LLAMA_MOE_CACHE_VK_PIPELINE` | Enabled when Vulkan MoE staging is active | Set to `0` to use Phase 4 staging without the parallel upload queue. Disabling `LLAMA_MOE_CACHE_VK_STAGING` also disables the queue. |
+| `LLAMA_MOE_CACHE_VK_BATCH` | Enabled with the Vulkan mmap upload pipeline | Set to `0` to record one completion event per piece during host cache lookups. |
+| `LLAMA_MOE_CACHE_VK_PROFILE` | Unset | Set to `1` to log cumulative host timings for Vulkan mmap lookups of up to eight tokens. Any value enables profiling. Unset it for throughput measurements. |
 | `LLAMA_MOE_CACHE_ADAPTIVE` | Disabled | Set to `1` to enable experimental adaptive warmup for Qwen4 Vulkan host lookups with zero CPU share. All other values keep the original ClassLRU policy. |
 | `LLAMA_MOE_CACHE_LAYER_STATS` | Disabled | Set to `1` to log hits, misses, CPU misses, hit rate and uploaded MiB per layer at shutdown for host lookups of up to eight tokens. |
 | `LLAMA_QWEN4_SPLIT_KPOOL` | Enabled when supported | Set to `0` to disable indexer cache compaction. Leave unset or set to `1` to enable it. Requires `qwen4exp`, one sequence (`--parallel 1`), `q8_0` keys, 128 values per indexer head and four tokens per pool. Other configurations keep the standard layout. |
@@ -277,6 +279,39 @@ Output hashes matched within each mode. Each MTP run accepted 151 of 208 drafts.
 | 2048 | 2 | 18.823 | 16.939 | -10.01% |
 | 2048 | 3 | 25.006 | 22.485 | -10.08% |
 | 2048 | 4 | 29.882 | 26.523 | -11.24% |
+
+#### Qwen4 benchmarks - Phase 10
+
+**Vulkan MoE upload events** now cover multiple pieces. The host lookup already waits for the backend to deliver the selected expert IDs, so it can reuse the previous layer's staging slots. When all pieces fit in the ring, a single event protects the upload. Larger requests submit up to three pieces per event so workers can refill earlier slots while later transfers run. FIFO reuse checks the event on the first slot of each group. Direct I/O and uploads outside the synchronized lookup keep per-piece events.
+
+The RX 7900 XTX used the [Phase 9 Q6 preset](#qwen4-benchmarks---phase-9), a 409600-token window and 11264 MiB of MoE cache. Phase 6 stayed off and Phases 7-9 stayed on. Each run started the same server binary with `LLAMA_MOE_CACHE_VK_BATCH=0` (off) or the variable unset (on). With profiling disabled, the server processed 32571 tokens after warmup and generated 256 tokens with seed 42 and no prompt reuse. Peak VRAM covers the whole device, sampled every 100 ms.
+
+| Batching | MTP | Run | Prefill (t/s) | Generation (t/s) | Peak device VRAM (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Off | On | 1 | 1470.13 | 70.93 | 23416 |
+| Off | On | 2 | 1470.28 | 72.48 | 24078 |
+| Off | On | 3 | 1474.85 | 72.08 | 23911 |
+| On | On | 1 | 1474.97 | 73.66 | 23316 |
+| On | On | 2 | 1466.55 | 72.37 | 23417 |
+| On | On | 3 | 1471.62 | 73.69 | 23996 |
+| Off | Off | 1 | 1561.13 | 48.07 | 20838 |
+| On | Off | 1 | 1563.80 | 48.37 | 20831 |
+
+- **With MTP (median of three runs per setting)** prefill 1470.28 -> 1471.62 t/s (+0.09%), generation 72.08 -> 73.66 t/s (+2.19%), peak VRAM 23911 -> 23417 MiB (-494 MiB).
+- **Without MTP (one run per setting)** prefill 1561.13 -> 1563.80 t/s (+0.17%), generation 48.07 -> 48.37 t/s (+0.61%), peak VRAM 20838 -> 20831 MiB (-7 MiB).
+
+Output hashes matched within each mode. Each MTP run accepted 151 of 208 drafts.
+
+The MTP runs had the same cache hit rate (88.47%) and small-batch upload volume (21538.12 MiB). Generation was faster in two of three pairs. The peak VRAM ranges overlap, and the cache and initial compute buffer reservations stayed unchanged. These runs do not establish a VRAM saving.
+
+**Host timing breakdown.** A separate pair of runs with `LLAMA_MOE_CACHE_VK_PROFILE=1` used a 3829-token prompt and 256 generated tokens with MTP. These totals include warmup and all host lookups of up to eight tokens. Both runs made 3674 upload calls for 25872 pieces.
+
+| Batching | Events | ID read and sync (ms) | Staging and submission (ms) | Worker wait within staging (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Off | 25872 | 270.598 | 1210.714 | 248.747 |
+| On | 5487 | 271.713 | 843.344 | 441.316 |
+
+Batching reduced event count by 78.79% and host time in the upload routine by 30.34%. Worker wait includes acquiring the queue lock and waiting for staged data. The host timer stops before asynchronous transfers necessarily finish. GPU idle time cannot be inferred from these values.
 
 ### Speculative Decoding & Model Loading
 - **`--spec-draft-vocab N`**: Scores only vocab prefix `[0, N)` plus trailing special tokens in `qwen35` and `qwen4exp` MTP draft steps using views of the existing LM head weight (zero extra memory; ~+8% t/s with `98304` on Qwen3.8 27B UD-Q4_K_XL, 77.2-79.3 -> 84.5-85.6 t/s).
