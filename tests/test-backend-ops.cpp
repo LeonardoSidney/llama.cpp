@@ -12319,6 +12319,48 @@ struct test_indexer_ranges : public test_lightning_indexer {
     }
 };
 
+struct test_indexer_topk : public test_top_k {
+    ggml_tensor * picks = nullptr;
+
+    test_indexer_topk(int64_t kv, int64_t nb) : test_top_k(GGML_TYPE_F32, { kv, nb, 1, 1 }, 512, true) {}
+
+    std::string op_desc(ggml_tensor *) override { return "INDEXER_TOPK"; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        input = test_indexer_ranges(ne[0], ne[1]).build_graph(ctx);
+        picks = ggml_top_k(ctx, input, k);
+        return picks;
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { input, picks }; }
+
+    double err(const float * a, const float * b, size_t n) override {
+        if (n == (size_t) ggml_nelements(input)) {
+            return std::equal(a, a + n, b) ? 0.0 : 1.0;
+        }
+        return test_top_k::err(a, b, n);
+    }
+
+    void initialize_tensors(ggml_context *) override {
+        // Integer inputs keep scores exact in F16 and F32, including ties at the cutoff.
+        for (int i = 0; i < 3; ++i) {
+            ggml_tensor * t = input->src[i];
+            std::vector<float> data(ggml_nelements(t));
+            for (size_t j = 0; j < data.size(); ++j) {
+                data[j] = i == 1 ? float((j/128) % 37) : 1.0f;
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        }
+
+        std::vector<int32_t> ranges(2*ne[1]);
+        for (int64_t i = 0; i < ne[1]; ++i) {
+            ranges[2*i] = i % 4 == 0 ? ne[0]/2 : i % 3;
+            ranges[2*i + 1] = i*ne[0]/(ne[1] - 1);
+        }
+        ggml_backend_tensor_set(input->src[3], ranges.data(), 0, ggml_nbytes(input->src[3]));
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -17447,6 +17489,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // lightning_indexer
     test_cases.emplace_back(new test_indexer_ranges(129, 9));
     test_cases.emplace_back(new test_indexer_ranges(1088, 32));
+    test_cases.emplace_back(new test_indexer_topk(1024, 17));
+    test_cases.emplace_back(new test_indexer_topk(1089, 17));
+    test_cases.emplace_back(new test_indexer_topk(2112, 33));
     for (int bs : { 1, 2, 3, 4, 5 }) {
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 129, bs, 1, 1, GGML_TYPE_F32));
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 129, bs, 1, 1, GGML_TYPE_Q8_0, 0, true));
