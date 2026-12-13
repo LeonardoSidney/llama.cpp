@@ -558,10 +558,13 @@ struct moe_cache_reader {
     };
 
     bool batch_events = false;
+    bool overlap = false;
 
     bool start_mmap_workers() {
         const char * batch = getenv("LLAMA_MOE_CACHE_VK_BATCH");
         batch_events = !batch || strcmp(batch, "0") != 0;
+        const char * early = getenv("LLAMA_MOE_CACHE_VK_OVERLAP");
+        overlap = batch_events && (!early || strcmp(early, "0") != 0);
         try {
             for (int i = 0; i < 4; ++i) {
                 workers.emplace_back([this] { worker(); });
@@ -784,13 +787,6 @@ struct moe_cache_reader {
                 done += n;
             }
         }
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            state.assign(pieces.size(), 0);
-            n_ready = 0;
-            n_taken = 0;
-        }
-
         // The host lookup already waited for this backend. Keep transfers moving when the ring wraps.
         size_t batch_size = 1;
         if (synced && batch_events) {
@@ -800,9 +796,24 @@ struct moe_cache_reader {
             }
         }
 
+        // Publish the first window together after the ID read has released all slots.
+        const bool early = synced && overlap && pieces.size() > workers.size() && pieces.size() <= st.slots.size();
+        size_t n_disp = early ? pieces.size() : 0;
+        for (size_t i = 0; i < n_disp; ++i) {
+            pieces[i].buf = st.slots[(st.next + i) % st.slots.size()].data;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            state.assign(pieces.size(), 0);
+            n_taken = 0;
+            n_ready = n_disp;
+        }
+        if (early) {
+            cv_work.notify_all();
+        }
+
         // keep up to n_slots reads in flight, a slot is reused once the upload from it is done
         size_t submitted = 0;
-        size_t n_disp = 0;
         for (size_t i = 0; i < pieces.size(); ++i) {
             while (ok && n_disp < pieces.size() && n_disp < submitted + st.slots.size()) {
                 slot & s = st.slots[(st.next + n_disp) % st.slots.size()];
@@ -838,7 +849,9 @@ struct moe_cache_reader {
             if (p.buf != nullptr && state[i] == 1) {
                 ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
                 bytes += p.n;
-                if (i + 1 < submitted + batch_size && i + 1 < pieces.size()) {
+                // Start the first transfer while workers stage the rest of the layer.
+                const bool first = early && i + 1 == 3;
+                if (!first && i + 1 < submitted + batch_size && i + 1 < pieces.size()) {
                     continue;
                 }
                 // Slots are reused in FIFO order. The first slot guards the entire batch.
