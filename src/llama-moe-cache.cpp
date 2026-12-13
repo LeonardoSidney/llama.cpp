@@ -74,6 +74,9 @@ struct moe_cache_lru {
     std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
     std::vector<int64_t> clock;    // [n_layer] tokens seen by the layer (as added by plan() for each ubatch)
 
+    // Remaining cache hits before a layer has enough history for the standard frequency classes.
+    std::vector<size_t> warmup;
+
     std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
     uint32_t seen_gen = 0;
     std::vector<int32_t> uniq;  // the distinct selected experts
@@ -144,7 +147,11 @@ struct moe_cache_lru {
         return std::min(n_class - 1, (int) std::log2(x));
     }
 
-    int class_of(int32_t key) const {
+    int class_of(int32_t key, bool warming) const {
+        if (warming) {
+            // Promote repeated experts earlier, but leave one-time uses in class zero.
+            return std::min(n_class - 1, (int) (std::log2(crf[key]) + 0.75f));
+        }
         return class_of_crf(crf[key]);
     }
 
@@ -155,8 +162,10 @@ struct moe_cache_lru {
 
     // an unused key gets 1 because crf[key] is 0 prior to first use
     // fma rounds the same on the host and on the device, a separate multiply and add may or may not be contracted
-    void use(int32_t il, int32_t key) {
-        crf[key]      = std::fma(crf[key], decay(clock[il] - last_use[key]), 1.0f);
+    void use(int32_t il, int32_t key, bool warming) {
+        const int64_t age = clock[il] - last_use[key];
+        const float factor = warming ? std::exp2(-age/(2*crf_half_life)) : decay(age);
+        crf[key]      = std::fma(crf[key], factor, 1.0f);
         last_use[key] = clock[il];
     }
 
@@ -204,7 +213,7 @@ struct moe_cache_lru {
         return -1;
     }
 
-    int32_t victim(int32_t il) const {
+    int32_t victim(int32_t il, bool warming) const {
         int32_t res = -1;
         double res_score = -1.0;
         for (int c = 0; c < n_class; ++c) {
@@ -217,7 +226,8 @@ struct moe_cache_lru {
                 return s; // unused slot
             }
             const int64_t age   = clock[key_layer(key)] - last_use[key];
-            const double  score = std::ldexp((double) age, -c); // age/2^class
+            // Give recency more weight while frequency estimates are still noisy.
+            const double score = warming ? age*std::exp2(-0.5*c) : std::ldexp((double) age, -c);
             if (score > res_score) {
                 res       = s;
                 res_score = score;
@@ -264,12 +274,13 @@ struct moe_cache_lru {
         int32_t * slots = slot_map[il];
 
         // update the CRF of all selected experts and promote hits before choosing victims for misses
+        const bool warming = !warmup.empty() && warmup[il] > 0;
         misses.clear();
         for (int32_t e : uniq) {
             const int32_t key = make_key(il, e);
-            use(il, key);
+            use(il, key, warming);
             if (slots[e] < n_slots) {
-                move(slots[e], class_of(key));
+                move(slots[e], class_of(key, warming));
                 n_hit++;
             } else {
                 misses.push_back(e);
@@ -324,7 +335,7 @@ struct moe_cache_lru {
         // so consecutive experts often get consecutive slots and one upload
         std::sort(misses.begin(), misses.end());
         for (int32_t e : misses) {
-            const int32_t s = victim(il);
+            const int32_t s = victim(il, warming);
             if (key_of[s] >= 0) {
                 slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
             } else {
@@ -333,8 +344,11 @@ struct moe_cache_lru {
             const int32_t key = make_key(il, e);
             key_of[s] = key;
             slots[e]  = s;
-            move(s, class_of(key));
+            move(s, class_of(key, warming));
             fills.push_back({ e, s });
+        }
+        if (warming) {
+            warmup[il] -= std::min(warmup[il], n_hit);
         }
         clock[il] += n_tokens;
         return true;
@@ -1045,6 +1059,7 @@ struct llama_moe_cache::impl {
 
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
+    std::vector<stats> layer_stats; // optional host lookups for batches of up to eight tokens
     stats stats_copy;  // experts copied from the cache for large batches
 
     std::vector<device> devices;
@@ -1412,6 +1427,21 @@ struct llama_moe_cache::impl {
             }
             ggml_backend_buffer_set_usage(g.dev.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             LLAMA_LOG_INFO("%s: %zu layers: ubatches of up to %d tokens look up and fill the cache within the graph\n", __func__, g.layers.size(), (int) max_in_graph);
+        }
+
+        const char * adaptive = getenv("LLAMA_MOE_CACHE_ADAPTIVE");
+        if (model.arch == LLM_ARCH_QWEN4EXP && n_zero == 0 && adaptive != nullptr && strcmp(adaptive, "1") == 0) {
+            for (group & g : groups) {
+                const auto dev = ggml_backend_get_device(devices[g.id].backend);
+                if (g.n_slots > 0 && !g.dev.ok && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "Vulkan") == 0) {
+                    g.lru.warmup.assign(layers.size(), 10ull*g.lru.n_expert);
+                    LLAMA_LOG_INFO("%s: adaptive MoE cache warmup for %zu layers, %zu hits per layer\n", __func__, g.layers.size(), g.lru.warmup.front());
+                }
+            }
+        }
+        const char * per_layer = getenv("LLAMA_MOE_CACHE_LAYER_STATS");
+        if (per_layer && strcmp(per_layer, "1") == 0) {
+            layer_stats.resize(layers.size());
         }
 
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
@@ -2021,11 +2051,17 @@ struct llama_moe_cache::impl {
             uploads.clear();
         }
 
-        stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
-        st.hits   += n_hit;
-        st.misses += fills.size() + cpu.size();
-        st.cpu    += cpu.size();
-        st.bytes  += bytes;
+        auto record = [&](stats & st) {
+            st.hits   += n_hit;
+            st.misses += fills.size() + cpu.size();
+            st.cpu    += cpu.size();
+            st.bytes  += bytes;
+        };
+        const bool small = ids.size() <= (size_t) 8*n_expert_used;
+        record(small ? stats_small : stats_large);
+        if (small && !layer_stats.empty()) {
+            record(layer_stats[il]);
+        }
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, stage(l.slot_map->data, ggml_nbytes(l.slot_map)), 0, ggml_nbytes(l.slot_map));
@@ -2042,6 +2078,9 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB\n",
                 name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0);
         };
+        for (size_t il = 0; il < layer_stats.size(); ++il) {
+            log(("host layer " + std::to_string(il) + " ubatch <= 8").c_str(), layer_stats[il]);
+        }
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
         if (stats_copy.hits > 0) {

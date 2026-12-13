@@ -35,6 +35,8 @@ Set these variables in the shell that starts `llama-server`. Restart the server 
 | `GGML_VK_DISABLE_FA_DECODE_VEC` | Unset (automatic kernel selection) | Set to `1` to benchmark without the RDNA3 split-KV decode kernel. Any value, including `0`, disables it. Run `unset GGML_VK_DISABLE_FA_DECODE_VEC` to restore automatic selection. |
 | `LLAMA_MOE_CACHE_VK_STAGING` | Enabled when supported | Set to `0` to disable the Vulkan MoE upload buffer. Unset it and restart the server to restore automatic selection. |
 | `LLAMA_MOE_CACHE_VK_PIPELINE` | Enabled when Vulkan MoE staging is active | Set to `0` to use Phase 4 staging without the parallel upload queue. Disabling `LLAMA_MOE_CACHE_VK_STAGING` also disables the queue. |
+| `LLAMA_MOE_CACHE_ADAPTIVE` | Disabled | Set to `1` to enable experimental adaptive warmup for Qwen4 Vulkan host lookups with zero CPU share. All other values keep the original ClassLRU policy. |
+| `LLAMA_MOE_CACHE_LAYER_STATS` | Disabled | Set to `1` to log hits, misses, CPU misses, hit rate and uploaded MiB per layer at shutdown for host lookups of up to eight tokens. |
 | `LLAMA_QWEN4_SPLIT_KPOOL` | Enabled when supported | Set to `0` to disable indexer cache compaction. Leave unset or set to `1` to enable it. Requires `qwen4exp`, one sequence (`--parallel 1`), `q8_0` keys, 128 values per indexer head and four tokens per pool. Other configurations keep the standard layout. |
 
 Compatible Qwen4 presets use the compact layout automatically. To restore a slot saved with the previous standard layout, start the server with compaction disabled.
@@ -144,6 +146,31 @@ The same server binary ran with `LLAMA_MOE_CACHE_VK_PIPELINE=0` (off) and with t
 | On | Off | 1 | 1590.11 | 45.75 | 19631 |
 
 Output hashes matched within each MTP setting. All four MTP runs accepted 146 of 216 draft tokens and reported an 86.79% MoE cache hit rate for batches of up to eight tokens. Peak device VRAM showed no consistent reduction.
+
+#### Qwen4 benchmarks - Phase 6
+
+**Adaptive MoE cache warmup** changes how the host ranks experts for eviction while each layer builds a history of reuse. It keeps the existing shared slots and VRAM budget. Each layer switches back to the standard policy after accumulating ten cache hits per expert on average (2560 total hits for a layer with 256 experts). This happens once per cache lifetime, across requests.
+
+During warmup, the frequency half-life is 256 tokens instead of 128. Repeated experts move to higher priority classes sooner (`floor(log2(CRF) + 0.75)`). The eviction score uses `age / 2^(class/2)` so a high count early in generation has less influence as the expert ages. The server logs `adaptive MoE cache warmup` for each eligible group. Device-side lookups, CPU sharing and other architectures retain the original policy. The cache tuning script also uses the original policy to match its simulator.
+
+These runs used the same binary before the default changed. To reproduce the comparison now, leave `LLAMA_MOE_CACHE_ADAPTIVE` unset (off) or set it to `1` (on). Each run started a fresh server with the [Phase 3 setup](#qwen4-benchmarks---phase-3), an 8192 MiB cache, a 524288-token context window and `LLAMA_MOE_CACHE_LAYER_STATS=1`. Throughput excludes warmup. Cache counters include warmup and cover host lookups of up to eight tokens. Peak VRAM covers the whole device.
+
+| Prompt | Generated | MTP | Adaptive | Prefill (t/s) | Generation (t/s) | Misses | Hit rate | Uploaded (MiB) | Peak VRAM (MiB) |
+| ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32571 | 256 | On | Off | 1495.13 | 67.38 | 10321 | 86.79% | 23187.48 | 22370 |
+| 32571 | 256 | On | Off | 1495.81 | 67.18 | 10321 | 86.79% | 23187.48 | 22025 |
+| 32571 | 256 | On | On | 1497.67 | 65.32 | 10240 | 86.89% | 23006.47 | 22363 |
+| 32571 | 256 | On | On | 1501.97 | 65.28 | 10240 | 86.89% | 23006.47 | 23085 |
+| 2221 | 768 | On | Off | 1039.12 | 60.50 | 25640 | 89.57% | 57177.39 | 22017 |
+| 2221 | 768 | On | On | 1081.59 | 61.01 | 25273 | 89.71% | 56368.52 | 21993 |
+| 32571 | 256 | Off | Off | 1580.34 | 45.37 | 10752 | 87.93% | 24091.42 | 19358 |
+| 32571 | 256 | Off | On | 1577.35 | 44.99 | 10669 | 88.02% | 23912.93 | 19723 |
+
+- **MTP, coding prompt (mean of two runs per setting)**. Generation 67.28 -> 65.30 t/s (-2.95%), prefill 1495.47 -> 1499.82 t/s (+0.29%). The cache avoided 81 misses (0.78%) and 181.01 MiB of uploads.
+- **No MTP, coding prompt (one run per setting)**. Generation 45.37 -> 44.99 t/s (-0.84%), prefill 1580.34 -> 1577.35 t/s (-0.19%). The cache avoided 83 misses (0.77%) and 178.49 MiB of uploads.
+- **MTP, Portuguese analysis (one run per setting)**. Generation 60.50 -> 61.01 t/s (+0.85%), prefill 1039.12 -> 1081.59 t/s (+4.09%). The cache avoided 367 misses (1.43%) and 808.87 MiB of uploads.
+
+Output hashes matched within each workload. Draft acceptance also matched with MTP.
 
 ### Speculative Decoding & Model Loading
 - **`--spec-draft-vocab N`**: Scores only vocab prefix `[0, N)` plus trailing special tokens in `qwen35` and `qwen4exp` MTP draft steps using views of the existing LM head weight (zero extra memory; ~+8% t/s with `98304` on Qwen3.8 27B UD-Q4_K_XL, 77.2-79.3 -> 84.5-85.6 t/s).
