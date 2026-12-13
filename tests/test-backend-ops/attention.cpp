@@ -1254,6 +1254,33 @@ struct test_top_k_rows : public test_top_k_mask {
     }
 };
 
+struct test_top_k_rows_mask : public test_top_k_rows {
+    ggml_tensor * list = nullptr;
+    ggml_tensor * mask = nullptr;
+    const bool mask_first;
+
+    test_top_k_rows_mask(int64_t nb, int64_t group, bool mask_first)
+        : test_top_k_rows(GGML_TYPE_I32, 32768, 4, 8192, 512, 3, true, nb, 2, group == 1 ? 253 : 232, !mask_first, group),
+          mask_first(mask_first) {}
+
+    std::string op_desc(ggml_tensor *) override { return "TOP_K_ROWS_MASK"; }
+    std::string vars() override { return test_top_k_rows::vars() + "," + VAR_TO_STR(mask_first); }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { list, mask }; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        list = test_top_k_rows::build_graph(ctx);
+        mask = ggml_custom_4d(ctx, GGML_TYPE_F16, list->ne[0], list->ne[1]*n_group, 1, ns, list->src, 4, nullptr,
+                GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_top_k_rows"));
+        memcpy(&mask->op_params[GGML_INTERNAL_OP_PARAMS], &list->op_params[GGML_INTERNAL_OP_PARAMS], 2*sizeof(int32_t));
+        ggml_set_name(mask, "mask");
+        if (gf) {
+            ggml_build_forward_expand(gf, mask_first ? mask : list);
+        }
+        return mask_first ? list : mask;
+    }
+};
+
 // ---- FA vec (Q,NE): forced-config numerical slice (Metal only) ----
 using set_fa_vec_override_t   = void (*)(int, int);
 using clear_fa_vec_override_t = void (*)(void);
@@ -1386,6 +1413,12 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         // one mask row for all rows and streams (QSA)
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 4, 70, 16, 3, true, 7, 1, 1, false, true));
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
+    }
+
+    for (bool mask_first : {false, true}) {
+        test_cases.emplace_back(new test_top_k_rows_mask(1, 1, mask_first));
+        test_cases.emplace_back(new test_top_k_rows_mask(3, 1, mask_first));
+        test_cases.emplace_back(new test_top_k_rows_mask(17, 8, mask_first));
     }
 
     for (ggml_type type : {GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_F32}) {
