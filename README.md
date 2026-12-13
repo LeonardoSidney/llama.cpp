@@ -31,6 +31,7 @@ Set these variables in the shell that starts `llama-server`. Restart the server 
 | --- | --- | --- |
 | `LLAMA_ARG_SPEC_DRAFT_VOCAB` | `0` (full vocabulary) | Set to `98304` to limit the MTP draft vocabulary. This is equivalent to `--spec-draft-vocab 98304` or `spec-draft-vocab = 98304` in the model preset. Use only one of these settings. |
 | `GGML_VK_DISABLE_FA_DECODE_VEC` | Unset (automatic kernel selection) | Set to `1` to benchmark without the RDNA3 split-KV decode kernel. Any value, including `0`, disables it. Run `unset GGML_VK_DISABLE_FA_DECODE_VEC` to restore automatic selection. |
+| `LLAMA_MOE_CACHE_VK_STAGING` | Enabled when supported | Set to `0` to disable the Vulkan MoE upload buffer. Unset it and restart the server to restore automatic selection. |
 | `LLAMA_QWEN4_SPLIT_KPOOL` | Enabled when supported | Set to `0` to disable indexer cache compaction. Leave unset or set to `1` to enable it. Requires `qwen4exp`, one sequence (`--parallel 1`), `q8_0` keys, 128 values per indexer head and four tokens per pool. Other configurations keep the standard layout. |
 
 Compatible Qwen4 presets use the compact layout automatically. To restore a slot saved with the previous standard layout, start the server with compaction disabled.
