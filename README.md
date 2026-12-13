@@ -394,6 +394,45 @@ The following runs used a 32571-token prompt without cache reuse, 256 generated 
 
 Response hashes matched within each mode. Each MTP run accepted 151 of 208 drafts. With MTP, the prototype was faster in three of five pairs. Mean generation was 74.23 -> 74.53 t/s (+0.39%), with paired differences from -1.72 to +2.60 t/s. The cache hit rate stayed at 88.47% in all ten MTP runs. The results do not establish a repeatable throughput or VRAM improvement. Phase 11 remains the default. All Phase 12 variants were temporary experiments.
 
+#### Qwen4 benchmarks - Phase 13
+
+**Offline MoE cache replay.** The current ClassLRU policy remains enabled. The best configuration on the five tuning traces reduced uploads by 1.13% there and by only 0.076% on three independent validation traces. These are simulated transfer counts. The experiment made no changes to server scheduling or generation speed.
+
+The RX 7900 XTX ran Qwen4-35B-A3B UD-Q6_K_XL with the [Phase 11 settings](#qwen4-benchmarks---phase-11), a 409600-token window, 11264 MiB of cache, zero CPU share and Phase 6 off. Each trace started with a fresh server, a 262-token warmup prompt and 16 generated tokens, followed by one request with seed 42 and no prompt reuse. The cache held 4576 of 10240 host experts. Each miss uploaded 2.461 MiB. The two Python runs used the same coding prompt, with MTP disabled only for the second one.
+
+The simulator reproduced the logged hit and miss counts for all eight traces, including warmup and both batch counters. Each row counts a distinct expert once per layer lookup. Cold misses count the first use of each layer and expert pair. The oracle uses future requests to evict the expert needed farthest in the future, keeping the entire current batch resident. Its miss count is a lower bound for these traces and slot budgets.
+
+| Set | Task | Prompt / generated | ClassLRU misses | Cold misses | Tuned misses | Oracle misses | Tuned savings (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tune | Python with MTP | 32571 / 256 | 8752 | 6854 | 8702 | 6854 | +123.05 |
+| Tune | Rust | 21 / 1024 | 17313 | 7955 | 16995 | 10877 | +782.58 |
+| Tune | SQL | 27 / 1024 | 23898 | 8822 | 23739 | 13494 | +391.29 |
+| Tune | TypeScript | 21 / 1024 | 22357 | 8712 | 22020 | 12435 | +829.34 |
+| Tune | Python without MTP | 32571 / 256 | 8068 | 6678 | 8023 | 6678 | +110.74 |
+| Validate | C++ | 29 / 1536 | 26284 | 8672 | 26206 | 14264 | +191.95 |
+| Validate | Go | 25 / 1536 | 31660 | 9036 | 31918 | 16673 | -634.92 |
+| Validate | pytest | 31 / 1536 | 28676 | 8645 | 28430 | 16061 | +605.39 |
+
+The sweep tested 12 frequency half-lives, eight age exponents and four class biases. For a decayed use count `crf`, the class is `min(7, floor(log2(crf) + bias))`. Eviction maximizes `age * 2^(-exponent * class)` among the oldest eligible slots in each class. Of 384 combinations, 15 reduced uploads on every tuning trace. The winner maximized the smallest percentage saving, breaking ties by total MiB saved. It used a half-life of 1024 tokens, exponent 0.75 and bias 0.75, compared with 128, 1 and 0 for ClassLRU.
+
+| Policy | Tuning misses | Validation misses | Validation upload change |
+| --- | ---: | ---: | ---: |
+| ClassLRU | 80388 | 86620 | Reference |
+| Plain LRU | 83121 | 92554 | +6.851% |
+| Phase 6 adaptive warmup | 80970 | 87566 | +1.092% |
+| Tuned ClassLRU | 79479 | 86554 | -0.076% |
+| Oracle | 50338 | 46998 | -45.742% |
+
+**Reproduction.** Use a distinct `LLAMA_MOE_CACHE_TRACE` path for each server run, for example `LLAMA_MOE_CACHE_TRACE=coding.mct`. This records expert IDs and forces host lookups. Stop the server cleanly before replay. Save its output in a matching file such as `coding.log` for `--check-logs`. Use traces with zero CPU share and the same cache budget. Only recorded cache lookups are simulated. Bulk transfers outside the cache are excluded.
+
+```sh
+python3 scripts/moe-cache-replay.py --mib 11264 --check-logs --jobs 8 \
+    --sweep grid.csv --train 5 --out policies.csv \
+    coding.mct rust.mct sql.mct typescript.mct plain.mct cpp.mct go.mct pytest.mct
+```
+
+The first five traces select the candidate. Replay any new trace with `--candidate 1024 0.75 0.75` in place of `--sweep grid.csv --train 5` to keep the parameters fixed. The simulator starts each trace with an empty cache. Positive `saved_mib` means fewer uploads than the baseline.
+
 ### Speculative Decoding & Model Loading
 - **`--spec-draft-vocab N`**: Scores only vocab prefix `[0, N)` plus trailing special tokens in `qwen35` and `qwen4exp` MTP draft steps using views of the existing LM head weight (zero extra memory; ~+8% t/s with `98304` on Qwen3.8 27B UD-Q4_K_XL, 77.2-79.3 -> 84.5-85.6 t/s).
 - **Direct I/O bounce buffer**: Probes `O_DIRECT` `pread` into pinned upload buffers and stages through an aligned host bounce buffer + `memcpy` when needed.
