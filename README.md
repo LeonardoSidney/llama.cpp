@@ -33,6 +33,7 @@ Set these variables in the shell that starts `llama-server`. Restart the server 
 | --- | --- | --- |
 | `LLAMA_ARG_SPEC_DRAFT_VOCAB` | `0` (full vocabulary) | Set to `98304` to limit the MTP draft vocabulary. This is equivalent to `--spec-draft-vocab 98304` or `spec-draft-vocab = 98304` in the model preset. Use only one of these settings. |
 | `GGML_VK_DISABLE_FA_DECODE_VEC` | Unset (automatic kernel selection) | Set to `1` to benchmark without the RDNA3 split-KV decode kernel. Any value, including `0`, disables it. Run `unset GGML_VK_DISABLE_FA_DECODE_VEC` to restore automatic selection. |
+| `GGML_VK_INDEXER_TOPK` | Enabled on compatible RDNA3 devices | Set to `0` to run the range-masked indexer and Top-K separately. This switch is independent of the adaptive MoE cache. |
 | `LLAMA_MOE_CACHE_VK_STAGING` | Enabled when supported | Set to `0` to disable the Vulkan MoE upload buffer. Unset it and restart the server to restore automatic selection. |
 | `LLAMA_MOE_CACHE_VK_PIPELINE` | Enabled when Vulkan MoE staging is active | Set to `0` to use Phase 4 staging without the parallel upload queue. Disabling `LLAMA_MOE_CACHE_VK_STAGING` also disables the queue. |
 | `LLAMA_MOE_CACHE_ADAPTIVE` | Disabled | Set to `1` to enable experimental adaptive warmup for Qwen4 Vulkan host lookups with zero CPU share. All other values keep the original ClassLRU policy. |
@@ -168,6 +169,41 @@ These runs used the same binary before the default changed. To reproduce the com
 - **MTP, Portuguese analysis (one run per setting)**. Generation 60.50 -> 61.01 t/s (+0.85%), prefill 1039.12 -> 1081.59 t/s (+4.09%). The cache avoided 367 misses (1.43%) and 808.87 MiB of uploads.
 
 Output hashes matched within each workload. Draft acceptance also matched with MTP.
+
+#### Qwen4 benchmarks - Phase 7
+
+**Indexer mask and Top-K fusion** moves the causal mask into the first Top-K pass on RDNA3 for four indexer heads, at least 1024 pools and 512 picks. The Lightning Indexer skips tiles outside every query's visible range. A block with up to 512 visible scores can emit candidates directly, with masked ties in input order. The regular search handles fully visible final blocks and visible ranges with NaNs or negative infinity. The dot products and candidate merges stay unchanged. Top-K Rows still reads the masked score tensor.
+
+The profiler reports `INDEXER_TOPK` for this path. The graph keeps both outputs and their inputs live through selection. With the 512K preset the initial Vulkan compute buffer reservations fell from 1322.17 to 1175.78 MiB for the main model and from 1229.75 to 953.50 MiB for MTP (**422.64 MiB combined**). The scheduler can resize buffers during inference.
+
+The same server binary ran with `GGML_VK_INDEXER_TOPK=0` (off) and the variable unset (on). Both used `LLAMA_MOE_CACHE_ADAPTIVE=0`, the [Phase 3 setup](#qwen4-benchmarks---phase-3), 8192 MiB of MoE cache, a 32571-token coding prompt and 256 generated tokens. The 524288-token window was only partially filled.
+
+| Fusion | MTP | Run | Prefill (t/s) | Generation (t/s) | Peak device VRAM (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Off | On | 1 | 1457.69 | 63.84 | 22247 |
+| Off | On | 2 | 1498.47 | 66.53 | 22265 |
+| Off | On | 3 | 1481.84 | 66.97 | 22377 |
+| On | On | 1 | 1449.69 | 56.23 | 21817 |
+| On | On | 2 | 1497.20 | 65.26 | 21777 |
+| On | On | 3 | 1492.95 | 67.33 | 21804 |
+| Off | Off | 1 | 1546.16 | 45.03 | 19550 |
+| On | Off | 1 | 1552.78 | 44.24 | 19556 |
+
+- **With MTP** (median of three runs per setting), prefill 1481.84 -> 1492.95 t/s (+0.75%), generation 66.53 -> 65.26 t/s (-1.91%).
+- **Without MTP** (one run per setting), prefill 1546.16 -> 1552.78 t/s (+0.43%), generation 45.03 -> 44.24 t/s (-1.75%).
+
+Median peak device VRAM with MTP fell from 22265 to 21804 MiB (**461 MiB less**). Without MTP the peak rose by 6 MiB. Output hashes matched within each mode. Each MTP run accepted 146 of 216 drafts. The fusion targets prefill. The small decode batches use the existing path. Generation varied across runs, so these timings do not establish a decode speedup.
+
+**Isolated Vulkan timings** cover the range indexer and Top-K together. Each entry is the median of three runs of eight graph evaluations after warmup. Synthetic causal ranges grow by one pool per four queries. Score and index hashes matched across all runs.
+
+| Pools | Queries | Off (us) | On (us) | Latency change |
+| ---: | ---: | ---: | ---: | ---: |
+| 1088 | 4096 | 1527.28 | 696.52 | -54.39% |
+| 2112 | 4096 | 2717.95 | 1932.76 | -28.89% |
+| 4160 | 4096 | 4483.02 | 3929.05 | -12.36% |
+| 8192 | 4096 | 5576.31 | 5332.23 | -4.38% |
+| 32768 | 128 | 912.20 | 909.93 | -0.25% |
+| 131072 | 128 | 3385.94 | 3405.03 | +0.56% |
 
 ### Speculative Decoding & Model Loading
 - **`--spec-draft-vocab N`**: Scores only vocab prefix `[0, N)` plus trailing special tokens in `qwen35` and `qwen4exp` MTP draft steps using views of the existing LM head weight (zero extra memory; ~+8% t/s with `98304` on Qwen3.8 27B UD-Q4_K_XL, 77.2-79.3 -> 84.5-85.6 t/s).

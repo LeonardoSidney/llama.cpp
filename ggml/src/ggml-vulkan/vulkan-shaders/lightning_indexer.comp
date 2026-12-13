@@ -75,6 +75,18 @@ void main() {
     const uint t0  = gl_WorkGroupID.y * BT;
     const uint s   = gl_WorkGroupID.z;
 
+    // The fused Top-K pass writes -inf for masked pools, including tiles skipped here.
+    if (ranges == 2) {
+        bool visible = false;
+        for (uint t = t0; t < min(t0 + BT, n_tokens); ++t) {
+            uvec2 range = bounds[t];
+            visible = visible || (ik0 < range.y && ik0 + BK > range.x);
+        }
+        if (!visible) {
+            return;
+        }
+    }
+
     if (fa_type_needs_shmem(FaTypeK)) {
         init_iq_shmem(gl_WorkGroupSize);
     }
@@ -173,7 +185,9 @@ void main() {
         const uint t = t0 + tl + j * TS;
         if (t < n_tokens) {
             const uint out_idx = ik + t * d_nb1 + s * d_nb3;
-            if (ranges != 0) {
+            if (ranges == 2) {
+                dst[out_idx] = score[j];
+            } else if (ranges != 0) {
                 const uvec2 range = bounds[t];
                 dst[out_idx] = ik >= range.x && ik < range.y ? score[j] : uintBitsToFloat(0xff800000u);
             } else {
