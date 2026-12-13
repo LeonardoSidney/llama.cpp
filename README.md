@@ -430,6 +430,37 @@ python3 scripts/moe-cache-replay.py --mib 11264 --check-logs --jobs 8 \
 
 The first five traces select the candidate. Replay any new trace with `--candidate 1024 0.75 0.75` in place of `--sweep grid.csv --train 5` to keep the parameters fixed. The simulator starts each trace with an empty cache. Positive `saved_mib` means fewer uploads than the baseline.
 
+#### Qwen4 benchmarks - Phase 14
+
+**Next-layer expert prefetch, offline only.** Keep ClassLRU and the Phase 11 runtime settings. With a 90% historical frequency threshold and a 32-visit window, at most 0.133% of demand misses could be hidden after accounting for the reserved slot. This estimate assumes that every useful transfer finishes in time. The traces contain no copy timing, so the experiment yields no tokens/s estimate.
+
+The simulator reproduced the server counters on all eight Phase 13 traces and five new Q6 runs with MTP. The new requests covered C, fiction, planning, math and text editing with 26, 40, 37, 38 and 768 prompt tokens respectively and 1024 generated tokens each. The 409600-token context was configured but never filled. Each trace starts with empty histories. All tasks and expert IDs use the same rules. Routing stays unchanged.
+
+One of 4576 slots holds at most one speculative upload for the next layer. A correct prediction exchanges that slot with the normal eviction victim. A wrong prediction discards the copy. Reserving the slot raised ClassLRU misses from 259456 to 259539. The table sums all 13 traces for a 32-visit window. Net hidden misses equal useful predictions minus the 83 additional misses. Extra upload volume counts wasted predictions and the 83 misses, at 2.461 MiB each.
+
+| Predictor | Threshold | Issued | Useful | Precision | Net hidden misses (best case) | Extra expert uploads (GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Last visit | None | 0 | 0 | n/a | -83 | 0.20 |
+| Recent visits | None | 148051 | 3025 | 2.04% | 2942 | 348.74 |
+| Cross-layer | None | 183662 | 8508 | 4.63% | 8425 | 421.14 |
+| Cross-layer | 25% | 50855 | 4698 | 9.24% | 4615 | 111.13 |
+| Cross-layer | 50% | 11423 | 2184 | 19.12% | 2101 | 22.40 |
+| Cross-layer | 75% | 2572 | 918 | 35.69% | 835 | 4.17 |
+| Cross-layer | 90% | 763 | 428 | 56.09% | 345 | 1.00 |
+| Cross-layer | 100% | 646 | 368 | 56.97% | 285 | 0.87 |
+
+All experts from the previous visit were still resident. The recent predictor ranks absent experts by how often they appeared in the target layer. The cross-layer predictor keeps separate histories keyed by each distinct first routed ID across tokens in the preceding layer. It selects the highest frequency across those histories. Both frequency predictors require four prior visits per history. The threshold measures past frequency, not a calibrated probability. Predictions stop at the last cached layer.
+
+At 90%, the 8-, 32- and 64-visit windows could hide at most 337, 345 and 344 net misses respectively. In all three cases the two long Python prompts issued no predictions and lost cache capacity. With no threshold, the 32-visit cross-layer predictor could hide at most 3.25% of misses while increasing expert upload volume by 67.54%.
+
+Use the Phase 13 capture procedure with one group of consecutive cached layers. Run the following in the repository root with the traces and matching logs in the current directory.
+
+```sh
+for window in 8 32 64; do
+    python3 scripts/moe-cache-prefetch.py --mib 11264 --check-logs --window "$window" --out "w$window.csv" *.mct
+done
+```
+
 ### Speculative Decoding & Model Loading
 - **`--spec-draft-vocab N`**: Scores only vocab prefix `[0, N)` plus trailing special tokens in `qwen35` and `qwen4exp` MTP draft steps using views of the existing LM head weight (zero extra memory; ~+8% t/s with `98304` on Qwen3.8 27B UD-Q4_K_XL, 77.2-79.3 -> 84.5-85.6 t/s).
 - **Direct I/O bounce buffer**: Probes `O_DIRECT` `pread` into pinned upload buffers and stages through an aligned host bounce buffer + `memcpy` when needed.
