@@ -312,6 +312,7 @@ struct vk_op_top_k_rows_push_constants {
     uint32_t b_offset;
     uint32_t e_offset;
     uint32_t d_offset;
+    uint32_t mask_offset;
 };
 
 struct vk_op_count_experts_push_constants {
