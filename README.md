@@ -1,6 +1,8 @@
 ## Fork Performance Optimizations
 
-This fork includes custom performance optimizations targeting AMD RDNA3 (Vulkan) and speculative decoding / model loading:
+This fork optimizes Vulkan on AMD RDNA3, speculative decoding and model loading.
+
+**Qwen4-35B-A3B UD-Q5_K_XL on RX 7900 XTX**. With a 32571-token prompt and 8192 MiB of MoE cache, batched uploads increased generation from 46.25 to **61.37 t/s with MTP (+32.7%)** and from 33.42 to **42.54 t/s without MTP (+27.3%)**. See the [indexer benchmarks](#qwen4-benchmarks---phase-3) and [MoE benchmarks](#qwen4-benchmarks---phase-4) for prefill, generation and peak VRAM.
 
 ### Test setup
 - **GPU**: PowerColor Hellhound RX 7900 XTX at stock settings, core clock locked at 1980 MHz (the card's stock clock). RADV (Mesa 26.3.1), Linux 7.3.
@@ -49,10 +51,14 @@ Keep separate `--slot-save-path` directories for standard and compact slots. If 
 
 ### Vulkan - Qwen4 sparse attention and indexer
 - **RDNA3 decode** specializes the Lightning Indexer for small batches and fuses `GET_ROWS` with `LIGHTNING_INDEXER` for compatible `q8_0` pooled keys at 1-4 tokens.
+  - **Phase 1** with MTP and 8192 MiB of MoE cache improved generation from 31.15 -> 32.70 t/s (+5.0%) and prefill from 508.90 -> 514.41 t/s (+1.1%) on a 32571-token prompt with 256 generated tokens.
 - **Top-K row lists** let Flash Attention read selected KV cells directly. The Vulkan implementation adapts [llama.cpp PR #34421](https://github.com/ggml-org/llama.cpp/pull/34421). Look for `Flash Attention over K/V rows enabled` in the startup log.
 - **Compact causal masks** store the visible pool range as two integers per token for batches larger than four tokens on supported single-sequence configurations. Look for `indexer pool ranges enabled` in the startup log. Both row lists and range masks are selected automatically.
+  - **Phase 2** combined row lists, range masks and split pooled keys. With 6144 MiB of MoE cache, prefill went from 519.19 -> 1373.95 t/s (+164.6%) and MTP generation from 27.64 -> 37.70 t/s (+36.4%). These compare one Phase 1 run with the mean of two Phase 2 runs. The output changed and draft acceptance rose from 133/243 to 146/216, so the generation difference includes the change in acceptance.
 - **Chunked indexer scores** split large prefill batches into at most eight query chunks. Each query still scores all pools. With Qwen4-35B-A3B UD-Q5_K_XL, a 524288-token context, `-ub 4096`, one sequence and `q8_0` KV, the Vulkan compute buffer reservation fell from 2969 to 1322 MiB for the main model and from 2830 to 1230 MiB for MTP. These are startup reservations. Actual VRAM use varies as the scheduler reallocates buffers.
-- **Top-K ranking during decode** shares comparisons across the four lanes that process a pool. On the RX 7900 XTX, `test-backend-ops perf -b Vulkan0 -o ggml_internal_top_k_rows` measured 13.29-13.63 us before and 6.00-6.17 us after per operation for 512 picks, 32768 cells and batches of one or three tokens.
+- **Top-K ranking during decode** shares comparisons across the four lanes that process a pool. On the RX 7900 XTX, `test-backend-ops perf -b Vulkan0 -o ggml_internal_top_k_rows` measured 13.29-13.63 us before and 6.00-6.17 us after per operation for 512 picks, 32768 cells and batches of one or three tokens (about 55% lower latency).
+  - **Phase 3** combined chunking and faster ranking. With MTP and 8192 MiB of MoE cache, prefill went from 1336.32 -> 1365.62 t/s (+2.2%) and generation from 43.98 -> 45.02 t/s (+2.4%). Peak VRAM dropped by 1448-1588 MiB. These compare a fresh Phase 2 run with the mean throughput of two Phase 3 runs.
+  - **Without MTP** at 8192 MiB, prefill went from 1459.74 -> 1431.64 t/s (-1.9%) and generation from 33.39 -> 33.42 t/s (+0.1%).
 - **Split pooled keys** store one 32-value `q8_0` block per pool member. On Qwen4-35B-A3B UD-Q5_K_XL with a 524288-token context and `q8_0` keys for both models, the main indexer cache shrank from 1360 to 850 MiB and the MTP indexer cache from 136 to 85 MiB, saving **561 MiB** total.
 
 #### Qwen4 benchmarks - Phase 3
@@ -69,8 +75,6 @@ After warmup, each run processed the same 32571-token prompt and generated 256 t
 | Phase 3 | 8192 | On | 1363.46 | 45.64 | 22149 |
 | Phase 3 repeat | 8192 | On | 1367.79 | 44.40 | 22009 |
 | Phase 3 | 6144 | On | 1378.48 | 37.84 | 19995 |
-
-At 8192 MiB with MTP, peak VRAM fell by 1448-1588 MiB. Without MTP, generation stayed near 33.4 t/s and prefill dropped by 1.9%.
 
 **Longer prompts** used 8192 MiB of MoE cache and 64 generated tokens. The 66638-token run tested chunking before the ranking change. The longest measured prompt used 98441 tokens of the configured 524288.
 
@@ -96,6 +100,9 @@ At 8192 MiB with MTP, peak VRAM fell by 1448-1588 MiB. Without MTP, generation s
 
 ### Vulkan - MoE cache uploads
 - **Batched uploads** use a reusable 32 MiB host buffer per Vulkan device with an active MoE cache when expert weights are memory-mapped and pageable. The backend can queue expert weights, scales and slot maps together. The next layer waits for its expert IDs before reusing the buffer. This keeps the same expert selection and eviction policy.
+  - **MTP, 8192 MiB** with staging disabled vs. enabled in the same binary, generation 46.25 -> 61.37 t/s (**+32.7%**), prefill 1354.65 -> 1341.03 t/s (-1.0%). The enabled figures average two runs.
+  - **MTP, 6144 MiB** from Phase 3 to Phase 4, generation 37.84 -> 51.01 t/s (**+34.8%**), prefill 1378.48 -> 1368.67 t/s (-0.7%).
+  - **Without MTP, 8192 MiB** from Phase 3 to Phase 4, generation 33.42 -> 42.54 t/s (**+27.3%**), prefill 1431.64 -> 1444.66 t/s (+0.9%).
 - The server logs `Vulkan_Host MoE upload buffer = 32.00 MiB` when active. Direct I/O, `--no-host`, failed host buffer allocation and transfers that do not fit use the existing upload paths.
 
 #### Qwen4 benchmarks - Phase 4
@@ -112,7 +119,7 @@ These runs used the [Phase 3 server setup](#qwen4-benchmarks---phase-3) and the 
 | Phase 4 enabled | 8192 | On | 1348.29 | 60.24 | 22049 |
 | Phase 4 enabled, repeat | 8192 | On | 1333.78 | 62.50 | 22652 |
 
-With 8192 MiB and MTP, generation averaged 61.37 t/s with staging enabled, up 32.7% from 46.25 t/s with staging disabled. Prefill was 0.5-1.5% slower. All three runs produced identical output and accepted 146 of 216 draft tokens. The cache reported the same 86.79% hit rate and 23187.48 MiB uploaded for batches of up to eight tokens in each run.
+With 8192 MiB and MTP, all three runs produced identical output and accepted 146 of 216 draft tokens. The cache reported the same 86.79% hit rate and 23187.48 MiB uploaded for batches of up to eight tokens in each run.
 
 ### Speculative Decoding & Model Loading
 - **`--spec-draft-vocab N`**: Scores only vocab prefix `[0, N)` plus trailing special tokens in `qwen35` and `qwen4exp` MTP draft steps using views of the existing LM head weight (zero extra memory; ~+8% t/s with `98304` on Qwen3.8 27B UD-Q4_K_XL, 77.2-79.3 -> 84.5-85.6 t/s).
