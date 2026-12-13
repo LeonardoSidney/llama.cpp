@@ -1339,6 +1339,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         // QSA decode: 512 pools of 4 cells and 3 tail cells, padded to 2304
         test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 512, 3, true, 1, 1, 253, true));
         test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 512, 3, true, 4, 1, 253));
+        test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 131, 3, true, 3, 1, 17));
         // one list per group of rows
         test_cases.emplace_back(new test_top_k_rows(type, 256, 4, 64, 16, 3, true, 32, 1, 5, false, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 1001, 4, 70, 16, 3, true, 8, 1, 0, false, 4));
@@ -2466,6 +2467,8 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     for (ggml_type type : { GGML_TYPE_I32, GGML_TYPE_F16 }) {
         for (int64_t n_kv : { 4352, 33024, 131328 }) {
             test_cases.emplace_back(new test_top_k_rows(type, n_kv, 4, n_kv/4, 512, 3, true, 1, 1, 253, true));
+            // MTP verification
+            test_cases.emplace_back(new test_top_k_rows(type, n_kv, 4, n_kv/4, 512, 3, true, 3, 1, 253, true));
         }
         for (int64_t n_kv : { 33024, 131328 }) {
             test_cases.emplace_back(new test_top_k_rows(type, n_kv, 4, n_kv/4, 512, 3, true, 512, 1, 2024, true, 8));
