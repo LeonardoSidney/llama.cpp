@@ -121,9 +121,17 @@ void ungrouped() {
         }
         // the rank of the pick puts the list in pick order
         uint r = 0;
-        for (uint j = 0; j < n_top4; ++j) {
+        // In full QSA workgroups four lanes share a pick. Split its rank comparisons across them.
+        const bool split = n_blk == 4 && (gl_WorkGroupID.y + 1)*BLOCK_SIZE <= n_top*n_blk;
+        for (uint j = split ? tid % 4 : 0; j < n_top4; j += split ? 4 : 1) {
             const uvec4 lt = uvec4(lessThan(sh_keys[j], uvec4(key)));
             r += lt.x + lt.y + lt.z + lt.w;
+        }
+        if (split) {
+            sh_count[tid] = r;
+            barrier();
+            const uint base = tid & ~3u;
+            r = sh_count[base] + sh_count[base + 1] + sh_count[base + 2] + sh_count[base + 3];
         }
         d = r*n_blk + e % n_blk;
 

@@ -13227,6 +13227,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // QSA decode: 512 pools of 4 cells and 3 tail cells, padded to 2304
         test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 512, 3, true, 1, 1, 253, true));
         test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 512, 3, true, 4, 1, 253));
+        test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 131, 3, true, 3, 1, 17));
         // one list per group of rows
         test_cases.emplace_back(new test_top_k_rows(type, 256, 4, 64, 16, 3, true, 32, 1, 5, false, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 1001, 4, 70, 16, 3, true, 8, 1, 0, false, 4));
@@ -17822,6 +17823,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (int64_t nb : { 1, 2048 }) {
             test_cases.emplace_back(new test_top_k_mask(GGML_TYPE_F16, n_kv, 4, n_kv/4, 512, 3, true, nb, 1, 1, true));
             test_cases.emplace_back(new test_top_k_mask(GGML_TYPE_F16, n_kv, 0, 0, 2048, 0, false, nb, 1, 1, true));
+        }
+    }
+
+    // Qwen4 decode and MTP verification with 512 selected pools and a three-cell tail.
+    for (ggml_type type : { GGML_TYPE_I32, GGML_TYPE_F16 }) {
+        for (int nb : { 1, 3 }) {
+            test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, nb, 1, 253, true));
         }
     }
 

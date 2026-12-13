@@ -962,47 +962,68 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    ggml_tensor * score;
-    if (inp_kpool->pool_mask->type == GGML_TYPE_I32) {
-        ggml_tensor * args[] = { q, pooled, weights, inp_kpool->pool_mask };
-        score = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_pool, n_tokens, 1, 1, args, 4, nullptr, GGML_N_TASKS_MAX,
-                const_cast<char *>("ggml_internal_indexer_ranges"));
-        res->add_fused_node({LLM_FUSED_OP_INDEXER_RANGES, score, il});
-    } else {
-        score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask);
-    }
-    cb(score, "indexer_score", il);
-
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
-    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
-    cb(top_k, "indexer_top_k", il);
-
-    // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
-    // keep the cells of the live picked pools and the tail, -inf elsewhere
-    // all retained cells are in the token's sequence, so the kq_mask is not needed
+    auto select = [&](ggml_tensor * query, ggml_tensor * w, ggml_tensor * mask, ggml_tensor * & score) {
+        if (mask->type == GGML_TYPE_I32) {
+            ggml_tensor * args[] = { query, pooled, w, mask };
+            score = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_pool, query->ne[2], 1, 1, args, 4, nullptr, GGML_N_TASKS_MAX,
+                    const_cast<char *>("ggml_internal_indexer_ranges"));
+            res->add_fused_node({LLM_FUSED_OP_INDEXER_RANGES, score, il});
+        } else {
+            score = ggml_lightning_indexer(ctx0, query, pooled, w, mask);
+        }
+        cb(score, "indexer_score", il);
+        ggml_tensor * picks = ggml_top_k(ctx0, score, n_top_pool);
+        cb(picks, "indexer_top_k", il);
+        return picks;
+    };
+
+    ggml_tensor * score;
     if (inp_kpool->n_group > 0) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
         const int64_t n_group = inp_kpool->n_group;
         const int64_t n_res   = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
 
-        *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
-                inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]
-        cb(*sel_rows, "indexer_sel_rows", il);
+        // At 512K a full 4096-token score matrix takes 2 GiB. Split queries on group boundaries, keeping all keys.
+        int64_t chunk = n_tokens;
+        if (inp_kpool->pool_mask->type == GGML_TYPE_I32 && n_group == 8) {
+            const int64_t target = (64LL << 20)/(n_pool*sizeof(float));
+            chunk = std::max<int64_t>(GGML_PAD((n_tokens + 7)/8, 256), target/256*256);
+        }
 
-        ggml_tensor * sel = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
-                inp_kpool->n_kv, n_res, n_group, type_mask); // [n_res, n_groups*n_group]
+        ggml_tensor * rows = nullptr;
+        ggml_tensor * sel  = nullptr;
+        for (int64_t off = 0; off < n_tokens; off += chunk) {
+            const int64_t count = std::min(chunk, n_tokens - off);
+            auto slice = [&](ggml_tensor * t) {
+                return count == n_tokens ? t : ggml_view_2d(ctx0, t, t->ne[0], count, t->nb[1], off*t->nb[1]);
+            };
+            ggml_tensor * query = count == n_tokens ? q : ggml_view_3d(ctx0, q, idx_dim, n_idx_h, count, q->nb[1], q->nb[2], off*q->nb[2]);
+            ggml_tensor * picks = select(query, slice(weights), slice(inp_kpool->pool_mask), score);
+            ggml_tensor * tail = slice(inp_kpool->tail_idxs);
+            ggml_tensor * r = qsa_top_k_rows(ctx0, picks, score, inp_kpool->pool_idxs, tail, inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32);
+            ggml_tensor * m = qsa_top_k_rows(ctx0, picks, score, inp_kpool->pool_idxs, tail, inp_kpool->n_kv, n_res, n_group, type_mask);
+            res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, r, il});
+            res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, m, il});
+
+            rows = rows ? ggml_concat(ctx0, rows, r, 1) : r;
+            sel  = sel  ? ggml_concat(ctx0, sel,  m, 1) : m;
+            if (chunk < n_tokens) {
+                // Schedule both consumers before the next score matrix so the allocator can reuse its storage.
+                ggml_build_forward_expand(gf, rows);
+                ggml_build_forward_expand(gf, sel);
+            }
+        }
+        *sel_rows = rows;
+        cb(rows, "indexer_sel_rows", il);
         cb(sel, "indexer_sel", il);
-
-        // probed with the row-list attention: a backend without the op keeps the mask path
-        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
-        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel,       il});
-
         return sel;
     }
 
+    ggml_tensor * top_k = select(q, weights, inp_kpool->pool_mask, score);
     if (cparams.fused_top_k_mask) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
