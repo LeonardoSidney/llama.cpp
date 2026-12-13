@@ -140,10 +140,12 @@ class ClassLRU:
     """moe_cache_lru, with its float32 rounding of the CRF"""
     N_CLASS = 8
     CRF_HALF_LIFE = 128.0  # tokens
+    class_bias = 0.0
 
     def __init__(self, layers, n_expert, n_slots):
         self.n_expert = n_expert
         self.n_slots = n_slots
+        self.age_weights = [2.0 ** -c for c in range(self.N_CLASS)]
         self.slot_map = {il: [n_slots] * n_expert for il in layers}
         self.key_of = [-1] * n_slots
         self.prev = [s - 1 for s in range(n_slots)]
@@ -181,7 +183,7 @@ class ClassLRU:
         self.list_of[s] = c
 
     def class_of(self, key):
-        return min(self.N_CLASS - 1, int(f32(math.log2(self.crf[key]))))  # (int) log2f
+        return min(self.N_CLASS - 1, int(f32(math.log2(self.crf[key])) + self.class_bias))  # (int) log2f
 
     def decayed_crf(self, il, key):
         crf = self.crf.get(key, 0.0)
@@ -208,7 +210,7 @@ class ClassLRU:
             key = self.key_of[s]
             if key < 0:
                 return s  # unused slot
-            score = math.ldexp(float(self.clock[key // self.n_expert] - self.last_use[key]), -c)  # age/2^class
+            score = (self.clock[key // self.n_expert] - self.last_use[key]) * self.age_weights[c]  # age/2^class
             if score > res_score:
                 res, res_score = s, score
         if res < 0:
