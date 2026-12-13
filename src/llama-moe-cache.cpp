@@ -626,7 +626,20 @@ struct moe_cache_reader {
         }
     }
 
+    struct timings {
+        int64_t ids_us = 0;
+        int64_t uploads_us = 0;
+        int64_t workers_us = 0;
+        size_t calls = 0;
+        size_t pieces = 0;
+        size_t events = 0;
+    };
+
+    bool batch_events = false;
+
     bool start_mmap_workers() {
+        const char * batch = getenv("LLAMA_MOE_CACHE_VK_BATCH");
+        batch_events = !batch || strcmp(batch, "0") != 0;
         try {
             for (int i = 0; i < 4; ++i) {
                 workers.emplace_back([this] { worker(); });
@@ -812,7 +825,7 @@ struct moe_cache_reader {
     }
 
     // In direct I/O mode, upload ranges outside the file mappings from their source.
-    void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
+    void upload(ggml_backend_t backend, const std::vector<range> & ranges, bool synced = false, timings * profile = nullptr) {
         const auto it = stages.find(backend);
         if (!ok || it == stages.end()) {
             for (const range & r : ranges) {
@@ -821,6 +834,7 @@ struct moe_cache_reader {
             return;
         }
         stage & st = it->second;
+        const int64_t start = profile ? ggml_time_us() : 0;
 
         // the workers are idle between uploads
         pieces.clear();
@@ -855,10 +869,20 @@ struct moe_cache_reader {
             n_taken = 0;
         }
 
+        // The host lookup already waited for this backend. Keep transfers moving when the ring wraps.
+        size_t batch_size = 1;
+        if (synced && batch_events) {
+            batch_size = pieces.size() <= st.slots.size() ? pieces.size() : std::min<size_t>(3, st.slots.size());
+            for (slot & s : st.slots) {
+                s.busy = false;
+            }
+        }
+
         // keep up to n_slots reads in flight, a slot is reused once the upload from it is done
+        size_t submitted = 0;
         size_t n_disp = 0;
         for (size_t i = 0; i < pieces.size(); ++i) {
-            while (ok && n_disp < pieces.size() && n_disp < i + st.slots.size()) {
+            while (ok && n_disp < pieces.size() && n_disp < submitted + st.slots.size()) {
                 slot & s = st.slots[(st.next + n_disp) % st.slots.size()];
                 if (s.busy) {
                     if (s.event) {
@@ -878,8 +902,12 @@ struct moe_cache_reader {
 
             const piece & p = pieces[i];
             if (p.buf != nullptr) {
+                const int64_t wait_start = profile ? ggml_time_us() : 0;
                 std::unique_lock<std::mutex> lock(mutex);
                 cv_done.wait(lock, [&] { return state[i] != 0; });
+                if (profile) {
+                    profile->workers_us += ggml_time_us() - wait_start;
+                }
                 if (state[i] == 2 && ok) {
                     LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
                     ok = false;
@@ -887,18 +915,31 @@ struct moe_cache_reader {
             }
             if (p.buf != nullptr && state[i] == 1) {
                 ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
-                slot & s = st.slots[(st.next + i) % st.slots.size()];
+                bytes += p.n;
+                if (i + 1 < submitted + batch_size && i + 1 < pieces.size()) {
+                    continue;
+                }
+                // Slots are reused in FIFO order. The first slot guards the entire batch.
+                slot & s = st.slots[(st.next + submitted) % st.slots.size()];
                 if (s.event) {
                     ggml_backend_event_record(s.event, backend);
+                    if (profile) {
+                        profile->events++;
+                    }
                 }
                 s.busy = true;
-                bytes += p.n;
             } else {
                 ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
             }
+            submitted = i + 1;
         }
 
         st.next = (st.next + n_disp) % st.slots.size();
+        if (profile) {
+            profile->uploads_us += ggml_time_us() - start;
+            profile->calls++;
+            profile->pieces += pieces.size();
+        }
     }
 };
 
@@ -1217,6 +1258,9 @@ struct llama_moe_cache::impl {
         std::atomic<size_t> n_cpu{0}; // misses computed since the last download
         std::atomic<bool>   failed{false};
     } hp;
+
+    const bool profile_uploads = getenv("LLAMA_MOE_CACHE_VK_PROFILE") != nullptr;
+    moe_cache_reader::timings upload_stats;
 
     std::unique_ptr<moe_cache_reader> reader;
     std::vector<moe_cache_reader::range> uploads;
@@ -2607,9 +2651,14 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
+        const bool profile = profile_uploads && n_tokens <= 8 && reader && reader->from_mmap();
+        const int64_t ids_start = profile ? ggml_time_us() : 0;
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
+        if (profile) {
+            upload_stats.ids_us += ggml_time_us() - ids_start;
+        }
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -2693,7 +2742,7 @@ struct llama_moe_cache::impl {
         }
 
         if (!uploads.empty()) {
-            reader->upload(backend, uploads);
+            reader->upload(backend, uploads, true, profile ? &upload_stats : nullptr);
             uploads.clear();
         }
 
@@ -3117,6 +3166,11 @@ struct llama_moe_cache::impl {
         };
         for (size_t il = 0; il < layer_stats.size(); ++il) {
             log(("host layer " + std::to_string(il) + " ubatch <= 8").c_str(), layer_stats[il]);
+        }
+        if (upload_stats.calls > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: Vulkan host timings (ubatch <= 8): IDs = %.3f ms, upload calls = %zu, pieces = %zu, events = %zu, staging and submission = %.3f ms (worker wait = %.3f ms)\n",
+                    upload_stats.ids_us/1000.0, upload_stats.calls, upload_stats.pieces, upload_stats.events,
+                    upload_stats.uploads_us/1000.0, upload_stats.workers_us/1000.0);
         }
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
