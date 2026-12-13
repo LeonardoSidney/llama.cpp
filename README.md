@@ -50,7 +50,33 @@ Keep separate `--slot-save-path` directories for standard and compact slots. If 
 - **RDNA3 decode** specializes the Lightning Indexer for small batches and fuses `GET_ROWS` with `LIGHTNING_INDEXER` for compatible `q8_0` pooled keys at 1-4 tokens.
 - **Top-K row lists** let Flash Attention read selected KV cells directly. The Vulkan implementation adapts [llama.cpp PR #34421](https://github.com/ggml-org/llama.cpp/pull/34421). Look for `Flash Attention over K/V rows enabled` in the startup log.
 - **Compact causal masks** store the visible pool range as two integers per token for batches larger than four tokens on supported single-sequence configurations. Look for `indexer pool ranges enabled` in the startup log. Both row lists and range masks are selected automatically.
+- **Chunked indexer scores** split large prefill batches into at most eight query chunks. Each query still scores all pools. With Qwen4-35B-A3B UD-Q5_K_XL, a 524288-token context, `-ub 4096`, one sequence and `q8_0` KV, the Vulkan compute buffer reservation fell from 2969 to 1322 MiB for the main model and from 2830 to 1230 MiB for MTP. These are startup reservations. Actual VRAM use varies as the scheduler reallocates buffers.
+- **Top-K ranking during decode** shares comparisons across the four lanes that process a pool. On the RX 7900 XTX, `test-backend-ops perf -b Vulkan0 -o ggml_internal_top_k_rows` measured 13.29-13.63 us before and 6.00-6.17 us after per operation for 512 picks, 32768 cells and batches of one or three tokens.
 - **Split pooled keys** store one 32-value `q8_0` block per pool member. On Qwen4-35B-A3B UD-Q5_K_XL with a 524288-token context and `q8_0` keys for both models, the main indexer cache shrank from 1360 to 850 MiB and the MTP indexer cache from 136 to 85 MiB, saving **561 MiB** total.
+
+#### Qwen4 benchmarks - Phase 3
+
+These Qwen4 server tests used an RX 7900 XTX with RADV, Qwen4-35B-A3B UD-Q5_K_XL, one slot, 524288 tokens of context, Flash Attention, `q8_0` KV, `-b 4096 -ub 4096` and `--n-cpu-moe 40`. MTP used probabilistic sampling, up to two draft tokens, a minimum draft probability of zero and `--spec-draft-vocab 98304`.
+
+After warmup, each run processed the same 32571-token prompt and generated 256 tokens with seed 42 and prompt reuse disabled. Peak VRAM is total device usage sampled every 100 ms. The Phase 2 baseline was rerun alongside Phase 3. Each row is an individual run.
+
+| Run | MoE cache (MiB) | MTP | Prefill (t/s) | Generation (t/s) | Peak VRAM (MiB) |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Phase 2 | 8192 | Off | 1459.74 | 33.39 | 21026 |
+| Phase 3 | 8192 | Off | 1431.64 | 33.42 | 19374 |
+| Phase 2 | 8192 | On | 1336.32 | 43.98 | 23597 |
+| Phase 3 | 8192 | On | 1363.46 | 45.64 | 22149 |
+| Phase 3 repeat | 8192 | On | 1367.79 | 44.40 | 22009 |
+| Phase 3 | 6144 | On | 1378.48 | 37.84 | 19995 |
+
+At 8192 MiB with MTP, peak VRAM fell by 1448-1588 MiB. Without MTP, generation stayed near 33.4 t/s and prefill dropped by 1.9%.
+
+**Longer prompts** used 8192 MiB of MoE cache and 64 generated tokens. The 66638-token run tested chunking before the ranking change. The longest measured prompt used 98441 tokens of the configured 524288.
+
+| Build | Prompt tokens | Prefill (t/s) | Generation (t/s) | Drafts accepted | Peak VRAM (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Chunking only | 66638 | 1269.59 | 30.39 | 24/76 | 22909 |
+| Phase 3 | 98441 | 1259.08 | 37.58 | 34/57 | 22092 |
 
 ### Vulkan (RDNA3) - Flash Attention
 - **Quantized KV in 64-row coopmat1 flip prefill**: Dequantizes legacy quantized K/V (`q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`) to `f16` while staging tiles in LDS, with dedicated 8-value `q5_1` and packed-math `q8_0` decode paths (`pp2048 @ d32768`: 436 -> 571 t/s on RX 7900 XTX, Qwen3.5 27B Q4_K_M, `q5_1` KV). On RDNA3 this path also replaces upstream's separate dequant-to-`f16` pass for `q8_0` (Qwen3.8 27B UD-Q4_K_XL, `q8_0` KV: `pp512 @ d32768` 540.75 -> 596.66 t/s, `@ d65536` 405.72 -> 471.40 t/s).
