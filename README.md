@@ -345,6 +345,55 @@ Output hashes matched within each mode. Each MTP run accepted 151 of 208 drafts.
 
 Worker wait fell 7.40%. This includes the queue lock and the wait for staged data. More frequent submissions increased total host time in the upload routine by 5.20%. Generation rose 1.31% in these shorter profiled runs. Host timings cannot establish GPU idle time or the duration of concurrent transfers.
 
+#### Qwen4 benchmarks - Phase 12
+
+**MoE worker investigation.** The RX 7900 XTX and Ryzen 7 5800X3D ran the [Phase 11 Q6 preset](#qwen4-benchmarks---phase-11) with a 409600-token window and 11264 MiB of MoE cache. Each diagnostic run used a fresh server, a 3829-token prompt after warmup, 256 generated tokens with MTP and seed 42. Host timers include warmup and cover lookups of up to eight tokens. Compare variants within each series because instrumentation and system load varied. These single-run trials screen candidates for further testing.
+
+| Workers | Worker wait (ms) | Upload routine (ms) | Generation (t/s) |
+| ---: | ---: | ---: | ---: |
+| 3 | 411.18 | 877.53 | 67.75 |
+| 4 | 385.37 | 854.20 | 68.46 |
+| 5 | 399.73 | 869.58 | 67.78 |
+| 6 | 609.11 | 1173.48 | 56.03 |
+| 8 | 474.84 | 968.49 | 65.74 |
+
+The early submission threshold stayed at five pieces throughout the worker sweep. With four workers, individual threads copied 5.57-5.70 GB each. Across the four threads, total copy time was 1956.86 ms and reacquiring the mutex after copies took 15.62 ms. These times overlap across threads. They exclude the initial queue wait. Three-piece and six-piece uploads accounted for 2634 of 3674 calls (71.7%) and 199.15 ms of the 385.37 ms caller wait.
+
+| Four-worker experiment | Worker wait (ms) | Upload routine (ms) | Generation (t/s) |
+| --- | ---: | ---: | ---: |
+| Reference, first run | 394.91 | 862.85 | 68.24 |
+| Caller copies the first piece for 3-15 pieces | 124.87 | 887.39 | 67.18 |
+| Caller helps only for three pieces | 302.13 | 864.81 | 67.85 |
+| Split large pieces in three- and six-range uploads | 365.07 | 921.20 | 67.32 |
+| Submit after the first piece instead of the third, including three-piece uploads | 388.79 | 957.84 | 66.25 |
+| Reference, last run | 391.56 | 859.24 | 68.47 |
+
+Caller copies move work outside the worker wait timer. The full upload routine includes that work. In a separate series, non-temporal stores with SSE2, AVX2 and AVX2 with prefetch yielded 63.42, 62.64 and 63.53 t/s, respectively. The two standard copy runs measured 66.45 and 66.28 t/s.
+
+**Selective wakeups.** A prototype notified the upload thread only when a worker completed the piece it was waiting for. Three additional profiled runs per setting showed median worker wait of 392.14 -> 400.46 ms (+2.12%), upload routine time of 866.06 -> 872.47 ms (+0.74%) and generation of 67.88 -> 67.94 t/s (+0.09%). The initial single-run improvement did not repeat.
+
+The following runs used a 32571-token prompt without cache reuse, 256 generated tokens and the same prototype binary with profiling disabled. Peak VRAM covers the whole device, sampled every 100 ms.
+
+| Selective wakeups | MTP | Run | Prefill (t/s) | Generation (t/s) | Peak device VRAM (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Off | On | 1 | 1467.62 | 74.39 | 23495 |
+| Off | On | 2 | 1469.87 | 75.09 | 23381 |
+| Off | On | 3 | 1467.60 | 74.38 | 23512 |
+| Off | On | 4 | 1468.93 | 72.55 | 23508 |
+| Off | On | 5 | 1468.41 | 74.75 | 23479 |
+| On | On | 1 | 1463.42 | 73.62 | 23583 |
+| On | On | 2 | 1466.95 | 75.49 | 23550 |
+| On | On | 3 | 1474.95 | 75.33 | 23379 |
+| On | On | 4 | 1460.63 | 75.16 | 23550 |
+| On | On | 5 | 1472.03 | 73.03 | 23354 |
+| Off | Off | 1 | 1556.36 | 49.19 | 21068 |
+| On | Off | 1 | 1557.47 | 49.40 | 20940 |
+
+- **With MTP (median of five runs per setting)** prefill 1468.41 -> 1466.95 t/s (-0.10%), generation 74.39 -> 75.16 t/s (+1.03%), peak VRAM 23495 -> 23550 MiB (+55 MiB).
+- **Without MTP (one run per setting)** prefill 1556.36 -> 1557.47 t/s (+0.07%), generation 49.19 -> 49.40 t/s (+0.43%), peak VRAM 21068 -> 20940 MiB (-128 MiB).
+
+Response hashes matched within each mode. Each MTP run accepted 151 of 208 drafts. With MTP, the prototype was faster in three of five pairs. Mean generation was 74.23 -> 74.53 t/s (+0.39%), with paired differences from -1.72 to +2.60 t/s. The cache hit rate stayed at 88.47% in all ten MTP runs. The results do not establish a repeatable throughput or VRAM improvement. Phase 11 remains the default. All Phase 12 variants were temporary experiments.
+
 ### Speculative Decoding & Model Loading
 - **`--spec-draft-vocab N`**: Scores only vocab prefix `[0, N)` plus trailing special tokens in `qwen35` and `qwen4exp` MTP draft steps using views of the existing LM head weight (zero extra memory; ~+8% t/s with `98304` on Qwen3.8 27B UD-Q4_K_XL, 77.2-79.3 -> 84.5-85.6 t/s).
 - **Direct I/O bounce buffer**: Probes `O_DIRECT` `pread` into pinned upload buffers and stages through an aligned host bounce buffer + `memcpy` when needed.
