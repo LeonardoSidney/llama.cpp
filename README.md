@@ -2,7 +2,7 @@
 
 This fork optimizes Vulkan on AMD RDNA3, speculative decoding and model loading.
 
-**Qwen4-35B-A3B UD-Q6_K_XL on RX 7900 XTX** is the current Qwen4 benchmark preset. With a 409600-token window, 9216 MiB of MoE cache and MTP, [Phase 8](#qwen4-benchmarks---phase-8) measured **1464.69 t/s prefill** and **65.31 t/s generation** on a 32571-token prompt.
+**Qwen4-35B-A3B UD-Q6_K_XL on RX 7900 XTX** is the current Qwen4 benchmark preset. With a 409600-token window, 11264 MiB of MoE cache and MTP, [Phase 9](#qwen4-benchmarks---phase-9) measured **1470.65 t/s prefill** and **72.02 t/s generation** on a 32571-token prompt.
 
 **Qwen4-35B-A3B UD-Q5_K_XL on RX 7900 XTX**. With MTP, a 32571-token prompt and 8192 MiB of MoE cache, parallel uploads increased prefill from 1369.62 to **1500.51 t/s (+9.6%)** and generation from 63.76 to **66.60 t/s (+4.5%)**. See the [Phase 5 results](#qwen4-benchmarks---phase-5) and earlier benchmarks for the [indexer](#qwen4-benchmarks---phase-3) and [batched uploads](#qwen4-benchmarks---phase-4).
 
@@ -36,6 +36,7 @@ Set these variables in the shell that starts `llama-server`. Restart the server 
 | `LLAMA_ARG_SPEC_DRAFT_VOCAB` | `0` (full vocabulary) | Set to `98304` to limit the MTP draft vocabulary. This is equivalent to `--spec-draft-vocab 98304` or `spec-draft-vocab = 98304` in the model preset. Use only one of these settings. |
 | `GGML_VK_DISABLE_FA_DECODE_VEC` | Unset (automatic kernel selection) | Set to `1` to benchmark without the RDNA3 split-KV decode kernel. Any value, including `0`, disables it. Run `unset GGML_VK_DISABLE_FA_DECODE_VEC` to restore automatic selection. |
 | `GGML_VK_INDEXER_TOPK` | Enabled on compatible RDNA3 devices | Set to `0` to run the range-masked indexer and Top-K separately. This switch is independent of the adaptive MoE cache. |
+| `GGML_VK_Q6_K_MOE` | Enabled on compatible RDNA3 devices | Set to `0` to use the generic Q6_K expert matrix-vector shader. |
 | `GGML_VK_TOP_K_ROWS_FUSION` | Enabled on compatible RDNA3 devices | Set to `0` to build the Top-K Rows index list and F16 attention mask separately. |
 | `LLAMA_MOE_CACHE_VK_STAGING` | Enabled when supported | Set to `0` to disable the Vulkan MoE upload buffer. Unset it and restart the server to restore automatic selection. |
 | `LLAMA_MOE_CACHE_VK_PIPELINE` | Enabled when Vulkan MoE staging is active | Set to `0` to use Phase 4 staging without the parallel upload queue. Disabling `LLAMA_MOE_CACHE_VK_STAGING` also disables the queue. |
@@ -241,6 +242,41 @@ Output hashes matched within each mode. Each MTP run accepted 151 of 208 drafts.
 | 3 | 1 | 47.82 | 47.05 | -1.60% |
 | 512 | 8 | 352.02 | 224.52 | -36.22% |
 | 4096 | 8 | 1216.39 | 869.93 | -28.48% |
+
+#### Qwen4 benchmarks - Phase 9
+
+**Q6_K expert projections** use fixed inner dimensions for Vulkan `MUL_MAT_ID` with F32 activations, eight selected experts and small batches. The 512-column down projection uses 32 lanes and four output rows per workgroup. The two 256-value blocks fill the wave. The 2048-column gate and up projections use 64 lanes and eight rows for batches of two to eight tokens. Single-token gate and up projections keep the generic shader. Expert placement, cache policy and activation precision stay unchanged.
+
+The RX 7900 XTX ran Qwen4-35B-A3B UD-Q6_K_XL with the [Phase 8](#qwen4-benchmarks---phase-8) settings except for the MoE cache budget, which increased from 9216 to 11264 MiB. Both sides of this comparison used 11264 MiB and a 409600-token window. Phase 6 stayed off and Phases 7 and 8 stayed on. Each run used a fresh server with the same binary, `GGML_VK_Q6_K_MOE=0` (off) or the variable unset (on). After warmup, each request processed 32571 tokens without prompt reuse and generated 256 tokens with seed 42. Peak VRAM covers the whole device, sampled every 100 ms.
+
+| Specialization | MTP | Run | Prefill (t/s) | Generation (t/s) | Peak device VRAM (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Off | On | 1 | 1464.81 | 70.30 | 23411 |
+| Off | On | 2 | 1470.93 | 72.03 | 23447 |
+| Off | On | 3 | 1474.86 | 72.12 | 23917 |
+| On | On | 1 | 1470.65 | 71.68 | 23405 |
+| On | On | 2 | 1465.49 | 72.02 | 23493 |
+| On | On | 3 | 1471.82 | 72.37 | 23361 |
+| Off | Off | 1 | 1561.61 | 48.09 | 20906 |
+| On | Off | 1 | 1564.00 | 47.45 | 20867 |
+
+- **With MTP (median of three runs per setting)** prefill 1470.93 -> 1470.65 t/s (-0.02%), generation 72.03 -> 72.02 t/s (-0.02%), peak VRAM 23447 -> 23405 MiB (-42 MiB).
+- **Without MTP (one run per setting)** prefill 1561.61 -> 1564.00 t/s (+0.15%), generation 48.09 -> 47.45 t/s (-1.32%), peak VRAM 20906 -> 20867 MiB (-39 MiB).
+
+Output hashes matched within each mode. Each MTP run accepted 151 of 208 drafts. The specialization targets decode. Large prefill batches use the existing matrix-matrix path. The server measurements show no clear MTP throughput or VRAM gain. Across all six MTP runs, the MoE cache recorded an 88.47% hit rate and 21538.12 MiB of uploads for batches of up to eight tokens, including warmup.
+
+**Isolated Vulkan timings** use 12 independent Q6_K projections per graph with eight of 16 experts selected per token. Each entry is the median time per projection over three runs of 150 graph evaluations after six warmups. The first projection's output hash matched across settings for each shape. The single-token 2048-column row is a control using the same shader in both runs.
+
+| Input columns | Tokens | Off (us) | On (us) | Latency change |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 1 | 14.584 | 11.567 | -20.69% |
+| 512 | 2 | 24.896 | 20.08 | -19.34% |
+| 512 | 3 | 33.704 | 27.712 | -17.78% |
+| 512 | 4 | 40.726 | 32.808 | -19.44% |
+| 2048 | 1 | 10.962 | 10.557 | -3.69% |
+| 2048 | 2 | 18.823 | 16.939 | -10.01% |
+| 2048 | 3 | 25.006 | 22.485 | -10.08% |
+| 2048 | 4 | 29.882 | 26.523 | -11.24% |
 
 ### Speculative Decoding & Model Loading
 - **`--spec-draft-vocab N`**: Scores only vocab prefix `[0, N)` plus trailing special tokens in `qwen35` and `qwen4exp` MTP draft steps using views of the existing LM head weight (zero extra memory; ~+8% t/s with `98304` on Qwen3.8 27B UD-Q4_K_XL, 77.2-79.3 -> 84.5-85.6 t/s).
