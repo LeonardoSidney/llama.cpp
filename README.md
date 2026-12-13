@@ -96,6 +96,26 @@ At 8192 MiB with MTP, peak VRAM fell by 1448-1588 MiB. Without MTP, generation s
 ### Vulkan - Operator Fusion
 - **Residual ADD fused into multi-token mat-vec**: Fuses `MUL_MAT` + `ADD` (and `MUL_MAT` + `ADD` + `ADD`) into the mat-vec shader for 2-5 tokens, the size of the MTP / speculative verify batches up to `--spec-draft-n-max 4`, so a verify batch dispatches 49 residual `ADD`s instead of 175. Fusion is capped at 5 tokens: at 8 the fused epilogue makes each mat-vec ~5% slower and `pp8` lost 1.1%. Qwen3.8 27B UD-Q4_K_XL, `q8_0` KV, interleaved runs: `pp2` 74.61 -> 74.89 t/s, `pp3` 109.34 -> 110.17 t/s, `pp4` 134.01 -> 135.37 t/s (mean of 3), `pp5` 150.21 -> 151.52 t/s (mean of 6), `pp8` unchanged (198.26 -> 198.54 t/s). No flag is needed, but the gain only shows with speculative decoding (`--spec-type draft-mtp` or ngram) and `--spec-draft-n-max` <= 4: plain generation runs 1 token at a time (already fused upstream) and prompt processing uses MMQ, not mat-vec.
 
+### Vulkan - MoE cache uploads
+- **Batched uploads** use a reusable 32 MiB host buffer per Vulkan device with an active MoE cache when expert weights are memory-mapped and pageable. The backend can queue expert weights, scales and slot maps together. The next layer waits for its expert IDs before reusing the buffer. This keeps the same expert selection and eviction policy.
+- The server logs `Vulkan_Host MoE upload buffer = 32.00 MiB` when active. Direct I/O, `--no-host`, failed host buffer allocation and transfers that do not fit use the existing upload paths.
+
+#### Qwen4 benchmarks - Phase 4
+
+These runs used the [Phase 3 server setup](#qwen4-benchmarks---phase-3) and the same 32571-token prompt. The last three rows compare the same Phase 4 binary with `LLAMA_MOE_CACHE_VK_STAGING=0` and with the variable unset.
+
+| Run | MoE cache (MiB) | MTP | Prefill (t/s) | Generation (t/s) | Peak VRAM (MiB) |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Phase 3 | 8192 | Off | 1431.64 | 33.42 | 19374 |
+| Phase 4 | 8192 | Off | 1444.66 | 42.54 | 19318 |
+| Phase 3 | 6144 | On | 1378.48 | 37.84 | 19995 |
+| Phase 4 | 6144 | On | 1368.67 | 51.01 | 19997 |
+| Phase 4 disabled | 8192 | On | 1354.65 | 46.25 | 22039 |
+| Phase 4 enabled | 8192 | On | 1348.29 | 60.24 | 22049 |
+| Phase 4 enabled, repeat | 8192 | On | 1333.78 | 62.50 | 22652 |
+
+With 8192 MiB and MTP, generation averaged 61.37 t/s with staging enabled, up 32.7% from 46.25 t/s with staging disabled. Prefill was 0.5-1.5% slower. All three runs produced identical output and accepted 146 of 216 draft tokens. The cache reported the same 86.79% hit rate and 23187.48 MiB uploaded for batches of up to eight tokens in each run.
+
 ### Speculative Decoding & Model Loading
 - **`--spec-draft-vocab N`**: Scores only vocab prefix `[0, N)` plus trailing special tokens in `qwen35` and `qwen4exp` MTP draft steps using views of the existing LM head weight (zero extra memory; ~+8% t/s with `98304` on Qwen3.8 27B UD-Q4_K_XL, 77.2-79.3 -> 84.5-85.6 t/s).
 - **Direct I/O bounce buffer**: Probes `O_DIRECT` `pread` into pinned upload buffers and stages through an aligned host bounce buffer + `memcpy` when needed.
