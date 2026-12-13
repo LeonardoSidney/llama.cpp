@@ -4074,6 +4074,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_MXFP4], OCP_DMMV_SHADERS(arr_dmmv_id_mxfp4_f32, reduc16), mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, true, use_subgroups16, force_subgroup_size16);
         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_NVFP4], OCP_DMMV_SHADERS(arr_dmmv_id_nvfp4_f32, reduc16), mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, true, use_subgroups16, force_subgroup_size16);
         create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_id_f32_bf16[w][GGML_TYPE_F8_E4M3], FP8_DMMV_SHADERS(arr_dmmv_id_f8_e4m3_f32, reduc16), mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq, 1, 1}, {wg_size_subgroup16, rm_iq}, true, use_subgroups16, force_subgroup_size16);
+        if (w == DMMV_WG_SIZE_SUBGROUP && device->architecture == AMD_RDNA3 && use_subgroups16 &&
+            device->subgroup_size_control && device->subgroup_min_size <= 32 && device->subgroup_size == 64) {
+            const char * enable = getenv("GGML_VK_Q6_K_MOE");
+            if (!enable || strcmp(enable, "0") != 0) {
+                // Each Q6_K block uses 16 lanes, so two blocks fill a wave32.
+                const auto & shader = arr_dmmv_id_q6_k_f32[reduc16][0];
+                ggml_vk_create_pipeline(device, device->pipeline_q6_k_id_512, "mul_mat_vec_id_q6_k_f32_512", shader.len, shader.data,
+                        "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {4, 1, 1}, {32, 4, 1, 0, 512}, 1, true, true, 32);
+            }
+        }
 
         if (device->integer_dot_product) {
             const uint32_t subgroup_size_int = (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control) ? device->subgroup_min_size : device->subgroup_size;
@@ -8808,6 +8818,10 @@ vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_t
         pipeline = get_pipeline(GGML_TYPE_Q8_1);
     }
     quantize_y = pipeline != nullptr;
+    if (!pipeline && indexed && a->type == GGML_TYPE_Q6_K && b->type == GGML_TYPE_F32 && dst->src[2]->ne[0] == 8 &&
+        a->ne[0] == 512 && m == 2048 && dst->type == GGML_TYPE_F32) {
+        pipeline = ctx->device->pipeline_q6_k_id_512;
+    }
     if (!pipeline) {
         pipeline = get_pipeline(ggml_vk_mat_vec_y_type(b, indexed));
     }
