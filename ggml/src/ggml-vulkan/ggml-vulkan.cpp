@@ -4747,6 +4747,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                   2 * (BLOCK_SIZE / device->subgroup_size) * sizeof(int);
             if (device->subgroup_arithmetic && device->subgroup_require_full_support && device->subgroup_shuffle && device->subgroup_ballot &&
                 nary_shmem <= device->properties.limits.maxComputeSharedMemorySize) {
+                if (BLOCK_SIZE == 1024 && device->architecture == vk_device_architecture::AMD_RDNA3) {
+                    const char * enable = getenv("GGML_VK_INDEXER_TOPK");
+                    if (!enable || strcmp(enable, "0") != 0) {
+                        ggml_vk_create_pipeline2(device, device->pipeline_indexer_topk, "indexer_topk", indexer_topk_len, indexer_topk_data, "main", 3,
+                                sizeof(vk_op_topk_push_constants), { BLOCK_SIZE, 1, 1 }, { BLOCK_SIZE, device->subgroup_size, device->subgroup_size_log2 }, 1, true, true, device->subgroup_size);
+                    }
+                }
                 ggml_vk_create_pipeline2(device, device->pipeline_topk_f32[i], "topk_f32_"+std::to_string(i), topk_nary_search_f32_len, topk_nary_search_f32_data, "main", 2, sizeof(vk_op_topk_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, device->subgroup_size, device->subgroup_size_log2}, 1, true, true, device->subgroup_size);
             } else if (2 * sizeof(int) * BLOCK_SIZE <= device->properties.limits.maxComputeSharedMemorySize) {
                 ggml_vk_create_pipeline2(device, device->pipeline_topk_f32[i], "topk_f32_"+std::to_string(i), topk_argsort_f32_len, topk_argsort_f32_data, "main", 2, sizeof(vk_op_topk_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, NCOLS_PADDED_LOG2}, 1, true);
@@ -14024,7 +14031,7 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
         gather ? get_misalign_bytes(ctx, k) : 0u,
         gather ? (uint32_t) k->ne[1] : 0u,
         gather ? ggml_get_op_params_f32(w, 0) : 0.0f,
-        (uint32_t) (m->type == GGML_TYPE_I32),
+        m->type == GGML_TYPE_I32 ? (ctx->num_additional_fused_ops == 1 ? 2u : 1u) : 0u,
         (uint32_t) (gather && k->ne[0] == 32),
     };
 
@@ -15383,8 +15390,14 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
 
         elements[0] = num_elements;
 
-        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf }, pc2, elements);
+        if (!done_one_iter && ctx->num_additional_fused_ops == 1 && src0->op == GGML_OP_CUSTOM) {
+            pipeline = ctx->device->pipeline_indexer_topk;
+            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf, ggml_vk_tensor_subbuffer(ctx, src0->src[3]) }, pc2, elements);
+        } else {
+            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf }, pc2, elements);
+        }
         num_elements = num_dst_elements;
         dbl_buf_index ^= 1;
         if (num_elements > k) {
@@ -16733,6 +16746,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     case GGML_OP_CUSTOM:
         if (ggml_vk_is_indexer_ranges(node)) {
             ggml_vk_lightning_indexer(ctx, compute_ctx, node);
+            if (ctx->num_additional_fused_ops == 1) {
+                ggml_vk_sync_buffers(ctx, compute_ctx);
+                ggml_vk_topk(ctx, compute_ctx, node, cgraph->nodes[node_idx + 1]);
+            }
         } else {
             GGML_ASSERT(ggml_vk_is_top_k_rows(node));
             ggml_vk_top_k_rows(ctx, compute_ctx, node);
@@ -18090,6 +18107,20 @@ static bool ggml_vk_match_ops(const struct ggml_cgraph * cgraph, int node_idx,
     return true;
 }
 
+static constexpr std::initializer_list<ggml_op> indexer_topk_pattern { GGML_OP_CUSTOM, GGML_OP_TOP_K };
+
+static bool ggml_vk_can_fuse_indexer_topk(ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i) {
+    const ggml_tensor * score = graph->nodes[i];
+    if (score->op != GGML_OP_CUSTOM || ctx->device->disable_fusion || !ctx->device->pipeline_indexer_topk || !ggml_vk_is_indexer_ranges(score) ||
+        !ggml_can_fuse_subgraph(graph, i, indexer_topk_pattern, { i, i + 1 })) {
+        return false;
+    }
+    const ggml_tensor * picks = graph->nodes[i + 1];
+    return picks->src[0] == score && picks->ne[0] == 512 && score->ne[0] >= 1024 && score->src[0]->ne[1] == 4 &&
+           score->ne[1] <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
+           ggml_is_contiguous(score);
+}
+
 static bool ggml_vk_can_fuse_indexer_rows(ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i) {
     if (graph->nodes[i]->op != GGML_OP_GET_ROWS || ctx->device->architecture != vk_device_architecture::AMD_RDNA3 ||
         !ggml_can_fuse_subgraph(graph, i, indexer_rows_pattern, { i + 3 }) ||
@@ -18971,6 +19002,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 // with a data dependency on that register. The overlap check still
                 // rejects partial overlaps (different base or size).
                 std::fill_n(op_srcs_fused_elementwise, 5, true);
+            } else if (ggml_vk_can_fuse_indexer_topk(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_ops_write_mask |= 1;
+                fusion_string = "INDEXER_TOPK";
+                std::fill_n(op_srcs_fused_elementwise, 2, false);
             } else if (ggml_vk_can_fuse_indexer_rows(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = indexer_rows_pattern.size() - 1;
                 fusion_string = "GET_ROWS_LIGHTNING_INDEXER";
@@ -19389,6 +19425,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_pattern(snake_pattern)) {
             continue;
         }
+        if (ggml_vk_can_fuse_indexer_topk(ctx, graph, first_unused) && match_pattern(indexer_topk_pattern, first_unused)) {
+            add_pattern_alloc_deps(indexer_topk_pattern, first_unused + 1);
+            keep_pattern(indexer_topk_pattern);
+            continue;
+        }
         if (match_indexer_rows(first_unused)) {
             add_pattern_alloc_deps(indexer_rows_pattern, first_unused + (int) indexer_rows_pattern.size() - 1);
             keep_pattern(indexer_rows_pattern);
@@ -19484,6 +19525,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(topk_moe_late_softmax, j) ||
                 match_pattern(snake_pattern, j) ||
                 in_qsa_pattern(j) ||
+                ggml_vk_can_fuse_indexer_topk(ctx, graph, j) ||
                 match_indexer_rows(j) ||
                 (j >= 2 && graph->nodes[j]->op == GGML_OP_FILL && match_indexer_rows(j - 2)) ||
                 match_pattern(rms_norm_mul_add_mul_pattern, j) ||

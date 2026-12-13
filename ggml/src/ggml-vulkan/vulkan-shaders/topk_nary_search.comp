@@ -16,7 +16,12 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 // Input can either be the source (A) or intermediate values (S).
 // Similarly, output can be either destination (D) or intermediate values (S).
+#ifdef INDEXER
+layout (binding = 0) buffer A {float data_a[];};
+layout (binding = 2) readonly buffer Ranges {uvec2 bounds[];};
+#else
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+#endif
 layout (binding = 0) readonly buffer S {ivec2 data_s[];};
 layout (binding = 1) writeonly buffer D {int data_d[];};
 layout (binding = 1) writeonly buffer T {ivec2 data_t[];};
@@ -56,13 +61,58 @@ uint f2ui(float x) {
 void topk(const uint row) {
     const int tid = int(gl_LocalInvocationID.x);
 
+#ifdef INDEXER
+    // Finish the indexer mask here. Top-K Rows also needs the masked scores.
+    const uvec2 range = bounds[row];
+    const uint col = gl_GlobalInvocationID.x;
+    const uint first = gl_WorkGroupID.x * BLOCK_SIZE;
+    const uint end = min(first + BLOCK_SIZE, p.ncols_input);
+    const uint lo = clamp(range.x, first, end);
+    const uint hi = max(lo, clamp(range.y, first, end));
+    const bool visible = col >= lo && col < hi;
+    const uint offset = row*p.ncols_input + col;
+    const float value = visible ? data_a[offset] : uintBitsToFloat(0xff800000u);
+    if (col < end && !visible) {
+        data_a[offset] = value;
+    }
+    // A short range fits without a search. Keep visible indices first, then masked ties in input order.
+    // A fully visible short final block still uses the search to preserve its tie order.
+    if (hi - lo <= p.k && hi - lo < end - first) {
+        if (tid == 0) {
+            sh_total = 0;
+        }
+        barrier();
+        if (visible && !(value > uintBitsToFloat(0xff800000u))) {
+            atomicOr(sh_total, 1u);
+        }
+        barrier();
+        const bool direct = sh_total == 0;
+        barrier();
+        if (direct) {
+            const uint rank = visible ? col - lo : col < lo ? hi - lo + col - first : col - first;
+            if (col < end && rank < p.k) {
+                if (p.last_pass != 0) {
+                    data_d[row*p.k + rank] = int(col);
+                } else {
+                    data_t[row*p.ncols_output + gl_WorkGroupID.x*p.k + rank] = ivec2(col, floatBitsToInt(value));
+                }
+            }
+            return;
+        }
+    }
+#endif
+
     // initialize indices
     if (gl_GlobalInvocationID.x < p.ncols_input) {
         if (p.first_pass != 0) {
             const uint row_offset = row * p.ncols_input;
             // NaN ranks lowest, like -inf, so that every value has a place in
             // the ordering the search below counts
+#ifdef INDEXER
+            float a = value;
+#else
             float a = float(data_a[row_offset + gl_GlobalInvocationID.x]);
+#endif
             if (isnan(a)) {
                 a = uintBitsToFloat(0xFF800000);
             }
