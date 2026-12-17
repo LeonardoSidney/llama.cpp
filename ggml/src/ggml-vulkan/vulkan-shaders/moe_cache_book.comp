@@ -1,0 +1,29 @@
+#version 450
+
+// ggml_internal_cache_book: the CRF and the promotion of the hits, then the misses again, the clock and the counters
+
+#include "moe_cache_common.glsl"
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+
+    const uint n_hit  = uint(LOG(0));
+    const uint n_miss = uint(LOG(1));
+
+    for (uint k = tid; k < n_hit; k += gl_WorkGroupSize.x) {
+        cache_use(il*n_expert + uint(LOG(3u + 2u*k)));
+    }
+    sync_all();
+
+    if (tid == 0) {
+        for (uint k = 0; k < n_hit + n_miss; ++k) {
+            cache_move(LOG(3u + 2u*k + 1u), cache_class_of(il*n_expert + uint(LOG(3u + 2u*k))));
+        }
+        data_clock[il]           += int64_t(LOG(2));
+        data_clock[n_layer + 0u] += int64_t(n_hit);
+        data_clock[n_layer + 1u] += int64_t(n_miss);
+        LOG(0) = 0;
+        LOG(1) = 0;
+        LOG(2) = 0;
+    }
+}

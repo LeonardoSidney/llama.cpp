@@ -316,6 +316,26 @@ struct vk_op_top_k_mask_push_constants {
     uint32_t d_offset;
 };
 
+struct vk_op_moe_cache_push_constants {
+    uint32_t il;
+    uint32_t n_ids;
+    uint32_t n_tokens;
+    uint32_t n_expert;
+    uint32_t n_layer;
+    uint32_t n_slots;
+    uint32_t n_class;
+    uint32_t n_decay;
+    uint32_t ids_offset;
+};
+
+struct vk_op_moe_cache_fill_push_constants {
+    uint32_t n;
+    uint32_t row_words;
+    uint32_t fills_offset;
+    uint32_t src_offset;
+    uint32_t dst_offset;
+};
+
 struct vk_op_top_k_rows_push_constants {
     uint32_t n_res;
     uint32_t n_kv;
