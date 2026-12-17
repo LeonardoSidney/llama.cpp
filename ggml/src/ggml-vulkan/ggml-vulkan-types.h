@@ -610,6 +610,13 @@ static constexpr uint32_t num_topk_pipelines = 11;
 static constexpr uint32_t vk_top_k_rows_wg      = 256;
 static constexpr uint32_t vk_top_k_rows_max_top = 2048;
 
+// MoE cache ops: the limits of the shared arrays of the assign op, the words that one fill workgroup copies
+static constexpr uint32_t vk_moe_cache_max_expert = 1024;
+static constexpr uint32_t vk_moe_cache_max_ids    = 512;
+static constexpr uint32_t vk_moe_cache_max_class  = 32;
+static constexpr uint32_t vk_moe_cache_fill_wg    = 256;
+static constexpr uint32_t vk_moe_cache_fill_chunk = 4*vk_moe_cache_fill_wg;
+
 // FWHT block widths with a dedicated pipeline. The subgroup shader keeps n/subgroup_size
 // values per invocation, so widths above fwht_max_subgroup_n, or a subgroup narrow enough to
 // exceed fwht_max_subgroup_el_w values, use the shared-memory shader with one row per
@@ -1129,6 +1136,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_top_k_mask_f32;
     vk_pipeline pipeline_top_k_rows_fused;
     vk_pipeline pipeline_top_k_rows[3]; // I32 list, F16 mask, F32 mask
+    vk_pipeline pipeline_moe_cache_assign;
+    vk_pipeline pipeline_moe_cache_book;
+    vk_pipeline pipeline_moe_cache_fill[2]; // uvec4 words, u32 words
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;
@@ -1562,6 +1572,8 @@ struct ggml_backend_vk_context {
 
     // Track which nodes have been used since the last sync, and whether they were written to
     std::vector<const ggml_tensor *> unsynced_nodes_written;
+    // results of MoE cache fills not yet synced: a node that takes one reads the copied rows
+    std::vector<const ggml_tensor *> unsynced_cache_fills;
     std::vector<const ggml_tensor *> unsynced_nodes_read;
     // The unsynced_nodes_written from expensive dispatches, which generated epilogues avoid reading.
     std::vector<const ggml_tensor *> unsynced_nodes_written_expensive;

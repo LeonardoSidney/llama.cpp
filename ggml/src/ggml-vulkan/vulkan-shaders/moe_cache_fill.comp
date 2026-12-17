@@ -1,0 +1,55 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+// ggml_internal_cache_fill: copy rows from host memory to rows of a tensor
+// fills I32 [n, 2 or more]: the row of the tensor, then the row of the host memory to copy there, -1 for none
+// workgroup (x, y) copies chunk y of entry x
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+#define UNROLL 4
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n;
+    uint row_words;    // words per row
+    uint fills_offset; // in elements
+    uint src_offset;   // in words
+    uint dst_offset;   // in words
+};
+
+layout(binding = 0, std430) readonly buffer F { int data_f[]; };
+layout(binding = 1, std430) readonly buffer S { WORD_TYPE data_s[]; };
+layout(binding = 2, std430) writeonly buffer D { WORD_TYPE data_d[]; };
+
+void main() {
+    const uint k = gl_WorkGroupID.x;
+    const int src_row = data_f[fills_offset + n + k];
+    if (src_row < 0) {
+        return;
+    }
+    const uint dst_row = uint(data_f[fills_offset + k]);
+
+    const uint s0 = src_offset + uint(src_row)*row_words;
+    const uint d0 = dst_offset + dst_row*row_words;
+
+    const uint chunk = BLOCK_SIZE*UNROLL;
+    const uint i0 = gl_WorkGroupID.y*chunk + gl_LocalInvocationID.x;
+
+    // several loads in flight, the source is read over the bus
+    WORD_TYPE v[UNROLL];
+    [[unroll]] for (uint u = 0; u < UNROLL; ++u) {
+        const uint i = i0 + u*BLOCK_SIZE;
+        if (i < row_words) {
+            v[u] = data_s[s0 + i];
+        }
+    }
+    [[unroll]] for (uint u = 0; u < UNROLL; ++u) {
+        const uint i = i0 + u*BLOCK_SIZE;
+        if (i < row_words) {
+            data_d[d0 + i] = v[u];
+        }
+    }
+}

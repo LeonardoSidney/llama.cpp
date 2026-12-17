@@ -1,0 +1,169 @@
+#version 450
+
+// ggml_internal_cache_assign: give a cache slot to each selected expert of a layer
+// dst I32 [n_ids, 4]: slot, expert to copy (-1 if none), slot if cached (else -1), slot if copied (else -1)
+
+#include "moe_cache_common.glsl"
+
+#define MAX_EXPERT 1024
+#define MAX_IDS    512
+#define MAX_CLASS  32
+
+shared int s_slot[MAX_EXPERT];  // slot of each expert, -2 if not selected, -1 if a miss without a slot yet
+shared int s_first[MAX_EXPERT]; // 1 + index of the expert in s_uniq, 0 if not selected
+shared int s_uniq[MAX_IDS];     // selected experts in the order of their first use
+shared int s_pos[MAX_IDS];      // index in ids of the first use
+shared int s_miss[MAX_IDS];     // misses, as indices in s_uniq
+shared int s_ids[MAX_IDS];
+
+shared int     c_slot[MAX_CLASS];
+shared int64_t c_score[MAX_CLASS];
+shared bool    c_empty[MAX_CLASS];
+
+shared uint n_uniq;
+shared uint n_miss;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint map_l = il*n_expert;
+
+    for (uint e = tid; e < n_expert; e += gl_WorkGroupSize.x) {
+        s_slot[e]  = -2;
+        s_first[e] = 0;
+    }
+    barrier();
+
+    for (uint i = tid; i < n_ids; i += gl_WorkGroupSize.x) {
+        const int e = data_ids[ids_offset + i];
+        s_ids[i]          = e;
+        s_slot[e]         = data_map[map_l + e];
+        data_d[n_ids + i]  = -1;
+    }
+    sync_all();
+
+    if (tid == 0) {
+        uint n = 0;
+        for (uint i = 0; i < n_ids; ++i) {
+            const int e = s_ids[i];
+            if (s_first[e] == 0) {
+                s_uniq[n] = e;
+                s_pos[n]  = int(i);
+                n++;
+                s_first[e] = int(n);
+            }
+        }
+        n_uniq = n;
+    }
+    sync_all();
+
+    // the CRF of the misses, the hits are left to the book op
+    for (uint k = tid; k < n_uniq; k += gl_WorkGroupSize.x) {
+        if (s_slot[s_uniq[k]] < 0) {
+            cache_use(map_l + s_uniq[k]);
+        }
+    }
+    sync_all();
+
+    if (tid == 0) {
+        uint n     = 0;
+        uint n_hit = 0;
+        for (uint k = 0; k < n_uniq; ++k) {
+            const int s = s_slot[s_uniq[k]];
+            if (s < 0) {
+                s_miss[n++] = int(k);
+            } else {
+                LOG(3u + 2u*n_hit + 0u) = s_uniq[k];
+                LOG(3u + 2u*n_hit + 1u) = s;
+                n_hit++;
+            }
+        }
+        // in expert order, so that consecutive experts often get consecutive slots
+        for (uint i = 1; i < n; ++i) {
+            const int k = s_miss[i];
+            uint j = i;
+            for (; j > 0 && s_uniq[s_miss[j - 1]] > s_uniq[k]; --j) {
+                s_miss[j] = s_miss[j - 1];
+            }
+            s_miss[j] = k;
+        }
+        n_miss = n;
+    }
+    sync_all();
+
+    // an empty slot, else the least recently used slot of each list not selected by this layer with the max age/2^class
+    for (uint i = 0; i < n_miss; ++i) {
+        if (tid < n_class) {
+            int s = HEAD(tid);
+            for (; s >= 0; s = NEXT(s)) {
+                const int key = KEY_OF(s);
+                if (key < 0 || uint(key) / n_expert != il || s_slot[uint(key) % n_expert] == -2) {
+                    break;
+                }
+            }
+            int64_t score = -1;
+            bool    empty = false;
+            if (s >= 0) {
+                const int key = KEY_OF(s);
+                empty = key < 0;
+                if (!empty) {
+                    score = (data_clock[uint(key) / n_expert] - data_last[key]) << (n_class - 1u - tid);
+                }
+            }
+            c_slot[tid]  = s;
+            c_score[tid] = score;
+            c_empty[tid] = empty;
+        }
+        sync_all();
+
+        if (tid == 0) {
+            int     v     = -1;
+            int64_t score = -1;
+            for (uint c = 0; c < n_class; ++c) {
+                if (c_empty[c]) {
+                    v     = c_slot[c];
+                    score = 0;
+                    break;
+                }
+                if (c_score[c] > score) {
+                    v     = c_slot[c];
+                    score = c_score[c];
+                }
+            }
+            if (score < 0) {
+                v = -1;
+            }
+            if (v >= 0) {
+                const int k = s_miss[i];
+                const int e = s_uniq[k];
+                if (KEY_OF(v) >= 0) {
+                    data_map[KEY_OF(v)] = -1;
+                } else {
+                    N_FILLED++;
+                }
+                KEY_OF(v)           = int(map_l) + e;
+                data_map[map_l + e] = v;
+                s_slot[e]           = v;
+                cache_move(v, cache_class_of(map_l + e));
+                data_d[n_ids + s_pos[k]] = e;
+                LOG(3u + 2u*(n_uniq - n_miss + i) + 0u) = e;
+                LOG(3u + 2u*(n_uniq - n_miss + i) + 1u) = v;
+            }
+        }
+        sync_all();
+    }
+
+    for (uint i = tid; i < n_ids; i += gl_WorkGroupSize.x) {
+        const int  e      = s_ids[i];
+        const int  s      = s_slot[e];
+        const bool copied = data_d[n_ids + s_pos[s_first[e] - 1]] >= 0;
+        data_d[i]            = s;
+        data_d[2u*n_ids + i] = copied ? -1 : s;
+        data_d[3u*n_ids + i] = copied ? s : -1;
+    }
+
+    if (tid == 0) {
+        LOG(0) = int(n_uniq - n_miss);
+        LOG(1) = int(n_miss);
+        LOG(2) = int(n_tokens);
+    }
+}

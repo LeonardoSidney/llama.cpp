@@ -4,6 +4,8 @@ This fork optimizes Vulkan on AMD RDNA3, speculative decoding and model loading.
 
 **Qwen4-35B-A3B UD-Q6_K_XL on RX 7900 XTX** is the current Qwen4 benchmark preset. With a 409600-token window, 11264 MiB of MoE cache and MTP, [Phase 11](#qwen4-benchmarks---phase-11) measured **1469.14 t/s prefill** and **74.91 t/s generation** on a 32571-token prompt.
 
+**Vulkan MoE cache lookup within the graph** ([Phase 15](#qwen4-benchmarks---phase-15)) needs `load-mode = none`. With the Q6 preset, MTP and a 16450-token prompt, generation went from 70.94 to **96.18 t/s (+35.6%)** with identical output.
+
 **Qwen4-35B-A3B UD-Q5_K_XL on RX 7900 XTX**. With MTP, a 32571-token prompt and 8192 MiB of MoE cache, parallel uploads increased prefill from 1369.62 to **1500.51 t/s (+9.6%)** and generation from 63.76 to **66.60 t/s (+4.5%)**. See the [Phase 5 results](#qwen4-benchmarks---phase-5) and earlier benchmarks for the [indexer](#qwen4-benchmarks---phase-3) and [batched uploads](#qwen4-benchmarks---phase-4).
 
 ### Test setup
@@ -44,6 +46,7 @@ Set these variables in the shell that starts `llama-server`. Restart the server 
 | `LLAMA_MOE_CACHE_VK_OVERLAP` | Enabled with Vulkan mmap event batching | Set to `0` to use Phase 10 scheduling. Disabling `LLAMA_MOE_CACHE_VK_BATCH` also disables early submission. |
 | `LLAMA_MOE_CACHE_VK_PROFILE` | Unset | Set to `1` to log cumulative host timings for Vulkan mmap lookups of up to eight tokens. Any value enables profiling. Unset it for throughput measurements. |
 | `LLAMA_MOE_CACHE_ADAPTIVE` | Disabled | Set to `1` to enable experimental adaptive warmup for Qwen4 Vulkan host lookups with zero CPU share. All other values keep the original ClassLRU policy. |
+| `LLAMA_MOE_CACHE_IN_GRAPH` | Enabled when supported | Set to `0` to look up the MoE cache on the host for every ubatch. The Vulkan lookup within the graph needs experts in the Vulkan host buffer (`load-mode = none`) and no CPU share. |
 | `LLAMA_MOE_CACHE_LAYER_STATS` | Disabled | Set to `1` to log hits, misses, CPU misses, hit rate and uploaded MiB per layer at shutdown for host lookups of up to eight tokens. |
 | `LLAMA_QWEN4_SPLIT_KPOOL` | Enabled when supported | Set to `0` to disable indexer cache compaction. Leave unset or set to `1` to enable it. Requires `qwen4exp`, one sequence (`--parallel 1`), `q8_0` keys, 128 values per indexer head and four tokens per pool. Other configurations keep the standard layout. |
 
@@ -459,6 +462,137 @@ for window in 8 32 64; do
     python3 scripts/moe-cache-prefetch.py --mib 11264 --check-logs --window "$window" --out "w$window.csv" *.mct
 done
 ```
+
+#### Qwen4 benchmarks - Phase 15
+
+**MoE cache lookup within the graph on Vulkan.** Batches of up to eight tokens pick the cache slots, copy the missing experts and update the cache state on the GPU, with no round trip to the host per layer. Three shaders port the CUDA ops `ggml_internal_cache_assign`, `ggml_internal_cache_book` and `ggml_internal_cache_fill`. The fill shader reads the experts from the Vulkan host buffer over PCIe. The fills of a layer run next to the matmuls of the cached experts. Only the matmuls of the copied experts wait for them. The CPU share of the misses is not supported.
+
+RADV cannot import memory-mapped model files (`VK_EXT_external_memory_host` rejects file-backed pages), so the shader can read the experts only from the pinned Vulkan host buffer. Use `load-mode = none`. The lazy `per_layer_token_embd` stays memory-mapped and read from disk on demand. With `load-mode = mmap` the cache keeps the host lookup. The server logs `ubatches of up to 8 tokens look up and fill the cache within the graph` when active.
+
+The startup log of this preset shows these buffers. Minimum available RAM during loading and inference was about 17 GB of 62 GB.
+
+```
+load_tensors:      Vulkan0 model buffer size =  3314.53 MiB
+load_tensors:  Vulkan_Host model buffer size = 25715.31 MiB
+load_tensors:   CPU_Mapped model buffer size = 20752.42 MiB
+```
+
+The RX 7900 XTX ran the server through the router with the preset below. Each setting started a fresh server from the same binary, with `LLAMA_MOE_CACHE_IN_GRAPH=0` (host) or the variable unset (graph). Each server processed the same 16450-token prompt three times without prompt reuse and generated 256 tokens with seed 42 and `reasoning_effort` `low`. The first request of each server includes warmup.
+
+| Lookup | Run | Prefill (t/s) | Generation (t/s) | Drafts accepted | Output hash |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Host | 1 | 1638.4 | 63.39 | 142/225 | a6637009 |
+| Host | 2 | 1887.6 | 70.80 | 143/222 | a0427860 |
+| Host | 3 | 1909.3 | 70.94 | 143/222 | a0427860 |
+| Graph | 1 | 1672.0 | 84.14 | 142/225 | a6637009 |
+| Graph | 2 | 1903.1 | 95.58 | 143/222 | a0427860 |
+| Graph | 3 | 1908.0 | 96.18 | 143/222 | a0427860 |
+
+- **Warm runs (2 and 3)** generation 70.80-70.94 -> 95.58-96.18 t/s (about +35%), prefill unchanged at 1888-1909 t/s. Large batches do not use the lookup.
+- Output hashes and draft acceptance matched run by run, so the cache policy and the results stay the same.
+- Sessions of several hours were not tested.
+
+With the same prompt and `load-mode = mmap`, a direct `llama-server` command without mmproj, `cache-ram` or the preset sampling settings measured 1199.8 and 1352.7 t/s prefill and 71.38 and 78.87 t/s generation. With `load-mode = none` and the host lookup the same command measured 1681.6 and 1888.9 t/s prefill and 73.77 and 81.13 t/s generation. The pinned experts upload faster during prefill even without this phase.
+
+<details>
+<summary>Preset</summary>
+
+```ini
+[*]
+jinja = true
+offline = true
+prio = 0
+slot-save-path = /mnt/nvme_xpg/models/llama-cpp-slots-save
+flash-attn = on
+log-verbosity = 4
+parallel = 1
+threads = 8
+threads-batch = 16
+metrics = true
+slots = true
+sleep-idle-seconds = -1
+
+[Qwen4-35B-A3B-UD-Q6_K_XL]
+reasoning-preserve = on
+chat-template-kwargs = {"reasoning_effort":"xhigh"}
+min-p = 0.00
+presence-penalty = 0.0
+repeat-penalty = 1.0
+temperature = 1
+top-k = 20
+top-p = 0.95
+cache-prompt = true
+cache-ram = 16384
+ctx-size = 409600
+cache-type-k = q8_0
+cache-type-v = q8_0
+device-draft = Vulkan0
+spec-draft-n-max = 2
+n-gpu-layers-draft = all
+draft-p-min = 0
+spec-type = draft-mtp
+spec-draft-type-v = q8_0
+spec-draft-type-k = q8_0
+spec-draft-vocab = 98304
+spec-draft-sampling = probabilistic
+batch-size = 4096
+ubatch-size = 4096
+n-gpu-layers = all
+n-cpu-moe = 40
+fit = off
+ot = per_layer_token_embd=CPU,blk\.40\.ffn_\w+=Vulkan0
+moe-cache-mib = 10240
+model = /mnt/nvme_xpg/models/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf
+device = Vulkan0
+load-mode = none
+lazy-mode = on
+mmproj-offload = false
+mmproj = /mnt/nvme_xpg/models/Qwen4-mmproj-F32.gguf
+```
+
+</details>
+
+<details>
+<summary>Reproduction</summary>
+
+Check the ops against the host reference first. All Vulkan cases must pass. The Q8_0 fill and the CPU share cases are reported as not supported.
+
+```sh
+cmake --build build --target test-moe-cache-ops llama-server -j
+./build/bin/test-moe-cache-ops
+```
+
+Build the request: a 16450-token prompt of generated Python functions.
+
+```sh
+python3 - <<'PY' > req.json
+import json
+txt = "\n".join(f"def func_{i}(x):\n    return x * {i} + {i*7} % 13" for i in range(600))
+print(json.dumps({"model": "Qwen4-35B-A3B-UD-Q6_K_XL",
+                  "messages": [{"role": "user", "content": "Explain briefly what this code does:\n" + txt}],
+                  "max_tokens": 256, "seed": 42, "cache_prompt": False,
+                  "chat_template_kwargs": {"reasoning_effort": "low"}}))
+PY
+```
+
+Run each setting with a fresh server. Use `LLAMA_MOE_CACHE_IN_GRAPH=0` for the host lookup and leave it unset for the lookup within the graph.
+
+```sh
+bench() {
+    env "$@" ./build/bin/llama-server --models-preset preset.ini --port 18099 > server.log 2>&1 &
+    sleep 2
+    for r in 1 2 3; do
+        curl -s -m 300 localhost:18099/v1/chat/completions -H 'Content-Type: application/json' -d @req.json > r$r.json
+        python3 -c "import json,hashlib; d=json.load(open('r$r.json')); t=d['timings']; print(round(t['prompt_per_second'],1), round(t['predicted_per_second'],2), t['draft_n_accepted'], t['draft_n'], hashlib.md5(d['choices'][0]['message']['content'].encode()).hexdigest()[:8])"
+    done
+    pkill -f "port 18099"; sleep 3
+}
+bench LLAMA_MOE_CACHE_IN_GRAPH=0
+bench
+grep "within the graph" server.log
+```
+
+</details>
 
 ### Speculative Decoding & Model Loading
 - **`--spec-draft-vocab N`**: Scores only vocab prefix `[0, N)` plus trailing special tokens in `qwen35` and `qwen4exp` MTP draft steps using views of the existing LM head weight (zero extra memory; ~+8% t/s with `98304` on Qwen3.8 27B UD-Q4_K_XL, 77.2-79.3 -> 84.5-85.6 t/s).
