@@ -249,6 +249,8 @@ Output hashes matched within each mode. Each MTP run accepted 151 of 208 drafts.
 
 **Q6_K expert projections** use fixed inner dimensions for Vulkan `MUL_MAT_ID` with F32 activations, eight selected experts and small batches. The 512-column down projection uses 32 lanes and four output rows per workgroup. The two 256-value blocks fill the wave. The 2048-column gate and up projections use 64 lanes and eight rows for batches of two to eight tokens. Single-token gate and up projections keep the generic shader. Expert placement, cache policy and activation precision stay unchanged.
 
+After the rebase onto b13449, only the 512-column kernel remains. Upstream now gives idle thread groups other rows for small-K K-quant mat-vec, and the generic shader matched or beat the 2048-column kernel (128 experts, 8 used: 2 tokens 9.58 vs 9.97 us, 3 tokens 13.8 vs 14.1 us, 4 tokens 17.5 vs 17.2 us). The 512-column kernel stayed faster than the new generic shader: 1 token 6.5 -> 5.5 us, 2 tokens 12.2 -> 9.7 us, 4 tokens 22.9 -> 18.6 us. The tables below were measured before the rebase.
+
 The RX 7900 XTX ran Qwen4-35B-A3B UD-Q6_K_XL with the [Phase 8](#qwen4-benchmarks---phase-8) settings except for the MoE cache budget, which increased from 9216 to 11264 MiB. Both sides of this comparison used 11264 MiB and a 409600-token window. Phase 6 stayed off and Phases 7 and 8 stayed on. Each run used a fresh server with the same binary, `GGML_VK_Q6_K_MOE=0` (off) or the variable unset (on). After warmup, each request processed 32571 tokens without prompt reuse and generated 256 tokens with seed 42. Peak VRAM covers the whole device, sampled every 100 ms.
 
 | Specialization | MTP | Run | Prefill (t/s) | Generation (t/s) | Peak device VRAM (MiB) |
