@@ -18078,11 +18078,6 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
         if (ggml_nrows(mul) != 1 && (!ggml_is_matrix(mul) || mul->ne[1] > 5 || ggml_vk_mul_mat_path(ctx, mul) != VK_MUL_MAT_VEC)) {
             return false;
         }
-        // The general overlap check skips leaf tensors. An in-place add can overwrite a mat-vec input.
-        const ggml_tensor * out = cgraph->nodes[node_idx + ops.size() - 1];
-        if (ggml_vk_tensors_overlap(mul->src[0], out, false) || ggml_vk_tensors_overlap(mul->src[1], out, false)) {
-            return false;
-        }
         if (!mm_add_ok(mul, add)) {
             return false;
         }
@@ -19745,17 +19740,17 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             continue;
         }
         if (ggml_vk_can_fuse_top_k_rows(ctx, graph, first_unused) && match_pattern(top_k_rows_pattern, first_unused)) {
-            add_pattern_alloc_deps(top_k_rows_pattern, first_unused + 1);
+            add_pattern_alloc_deps((int) top_k_rows_pattern.size(), first_unused + 1);
             keep_pattern(top_k_rows_pattern);
             continue;
         }
         if (ggml_vk_can_fuse_indexer_topk(ctx, graph, first_unused) && match_pattern(indexer_topk_pattern, first_unused)) {
-            add_pattern_alloc_deps(indexer_topk_pattern, first_unused + 1);
+            add_pattern_alloc_deps((int) indexer_topk_pattern.size(), first_unused + 1);
             keep_pattern(indexer_topk_pattern);
             continue;
         }
         if (match_indexer_rows(first_unused)) {
-            add_pattern_alloc_deps(indexer_rows_pattern, first_unused + (int) indexer_rows_pattern.size() - 1);
+            add_pattern_alloc_deps((int) indexer_rows_pattern.size(), first_unused + (int) indexer_rows_pattern.size() - 1);
             keep_pattern(indexer_rows_pattern);
             continue;
         }
