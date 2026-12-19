@@ -4587,6 +4587,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_add(type_a, 2048, n, 2048, MUL_MAT_ADD_B_INPLACE));
         }
     }
+    for (int64_t n : {4, 6}) {
+        test_cases.emplace_back(new test_mul_mat_epilogue(GGML_TYPE_Q5_K, 1000, n, 1024, {"add", "add"}));
+    }
     // fusable ops after a mat-vec: every kind, with full and broadcast operands
     for (int64_t n : {1, 3, 5}) {
         for (bool broadcast : {false, true}) {

@@ -18050,8 +18050,7 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
     auto const &mm_add_ok = [&](const ggml_tensor *mul, const ggml_tensor *add) {
         const ggml_tensor *bias = add->src[0] == mul ? add->src[1] : add->src[0];
 
-        // mat-vec only
-        if (ggml_nrows(mul) != 1) {
+        if (ggml_nrows(mul) != 1 && !ggml_are_same_stride(mul, add)) {
             return false;
         }
         // shaders assume the types match
@@ -18075,6 +18074,15 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
         const ggml_tensor *mul = cgraph->nodes[node_idx];
         const ggml_tensor *add = cgraph->nodes[node_idx + 1];
 
+        // Wider verify batches can run slower with the fused adds.
+        if (ggml_nrows(mul) != 1 && (!ggml_is_matrix(mul) || mul->ne[1] > 5 || ggml_vk_mul_mat_path(ctx, mul) != VK_MUL_MAT_VEC)) {
+            return false;
+        }
+        // The general overlap check skips leaf tensors. An in-place add can overwrite a mat-vec input.
+        const ggml_tensor * out = cgraph->nodes[node_idx + ops.size() - 1];
+        if (ggml_vk_tensors_overlap(mul->src[0], out, false) || ggml_vk_tensors_overlap(mul->src[1], out, false)) {
+            return false;
+        }
         if (!mm_add_ok(mul, add)) {
             return false;
         }
