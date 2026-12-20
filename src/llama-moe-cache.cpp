@@ -3355,6 +3355,13 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         res.slots = two_pass ? plane(assign, 2) : plane(filled, 0);
         if (two_pass) {
             res.slots_miss = plane(filled, 3);
+            if (!share && layer.down_exps) {
+                ggml_backend_t backend = pimpl->backend(il);
+                auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+                using prefer_sum_fn = bool (*)(ggml_backend_t, const ggml_tensor *, const ggml_tensor *);
+                auto prefer_sum = (prefer_sum_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_moe_cache_prefer_sum");
+                res.reduce_per_pass = prefer_sum && prefer_sum(backend, pimpl->get_experts(layer.down_exps, il), ids);
+            }
         }
         if (share) {
             res.host_ids = plane(assign, 4);

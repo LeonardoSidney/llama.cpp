@@ -10877,7 +10877,12 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
         }
         // Fused gate+up was slower for dense FFNs with n_ff > n_embd.
         // Both projections use the same shader and must match in weight type, shape and scale layout.
-        return (mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2]->ne[1] <= VK_MOE_GATE_UP_MAX_TOKENS : mm->src[0]->ne[1] <= mm->src[0]->ne[0]) &&
+        // On RDNA3 the Q6_K gate and up projections also benefit at 3 and 4 tokens, especially with masked slots.
+        const bool rdna3_q6 = mm->op == GGML_OP_MUL_MAT_ID && ctx->device->architecture == AMD_RDNA3 &&
+                             a->type == GGML_TYPE_Q6_K && a->ne[0] == 2048 && a->ne[1] == 512 &&
+                             mm->src[1]->ne[1] == 1 && mm->src[2]->ne[0] == 8 && !bias && !sg;
+        const int64_t max_tokens = rdna3_q6 ? 4 : VK_MOE_GATE_UP_MAX_TOKENS;
+        return (mm->op == GGML_OP_MUL_MAT_ID ? mm->src[2]->ne[1] <= max_tokens : a->ne[1] <= a->ne[0]) &&
                ggml_vk_moe_vec_supported(ctx, up) &&
                up->src[0]->type == mm->src[0]->type &&
                ggml_are_same_shape(up->src[0], mm->src[0]) &&
@@ -21710,8 +21715,20 @@ static ggml_backend_feature * ggml_backend_vk_get_features(ggml_backend_reg_t re
     return features + 1;
 }
 
+static bool ggml_backend_vk_moe_cache_prefer_sum(ggml_backend_t backend, const ggml_tensor * down, const ggml_tensor * ids) {
+    const auto & device = ((ggml_backend_vk_context *) backend->context)->device;
+    return device->architecture == AMD_RDNA3 && !device->disable_fusion &&
+           device->subgroup_arithmetic && device->subgroup_require_full_support &&
+           down->type == GGML_TYPE_Q6_K && down->ne[0] == 512 && down->ne[1] == 2048 &&
+           ids->ne[0] == 8 && ids->ne[1] <= VK_MOE_SUM_MAX_TOKENS &&
+           ggml_vk_moe_dispatch_fits(device, 8, 2048, 8, 1);
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
+    if (strcmp(name, "ggml_backend_moe_cache_prefer_sum") == 0) {
+        return (void *) ggml_backend_vk_moe_cache_prefer_sum;
+    }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *) ggml_backend_vk_get_features;
     }

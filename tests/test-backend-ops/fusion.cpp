@@ -3264,9 +3264,10 @@ struct test_moe_down_sum : public test_case {
     const int64_t n;    // tokens
     const int scale;    // weight scales, see moe_mul_mat
     const int w_layout; // the routing weights: 0 is [1, n_used, n], 1 is [2, n_used/2, n] (broadcast), 2 is a view at byte offset 4
+    const bool skip;
 
     std::string vars() override {
-        return VARS_TO_STR9(type, n_mats, n_used, m, k, bias, n, scale, w_layout);
+        return VARS_TO_STR10(type, n_mats, n_used, m, k, bias, n, scale, w_layout, skip);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -3281,8 +3282,8 @@ struct test_moe_down_sum : public test_case {
     }
 
     test_moe_down_sum(ggml_type type = GGML_TYPE_Q4_K, int n_mats = 32, int n_used = 8, int64_t m = 256, int64_t k = 512,
-                      int bias = 0, int64_t n = 1, int scale = 0, int w_layout = 0)
-        : type(type), n_mats(n_mats), n_used(n_used), m(m), k(k), bias(bias), n(n), scale(scale), w_layout(w_layout) {}
+                      int bias = 0, int64_t n = 1, int scale = 0, int w_layout = 0, bool skip = false)
+        : type(type), n_mats(n_mats), n_used(n_used), m(m), k(k), bias(bias), n(n), scale(scale), w_layout(w_layout), skip(skip) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a   = ggml_new_tensor_3d(ctx, type, k, m, n_mats);
@@ -3325,7 +3326,7 @@ struct test_moe_down_sum : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        init_mul_mat_id_tensors(ctx, n_mats);
+        init_mul_mat_id_tensors(ctx, n_mats, skip);
     }
 };
 
@@ -3938,6 +3939,7 @@ struct test_mul_mat_fusion : public test_case {
         bool bias = false;
         int scale = 0;
         gate_up_variant variant = NORMAL;
+        bool skip = false;
     };
     bool gate_up_only = false;
     int scale = 0;
@@ -3957,7 +3959,7 @@ struct test_mul_mat_fusion : public test_case {
 
     test_mul_mat_fusion(ggml_type type, ggml_glu_op op, int64_t tokens, int64_t rows, int64_t k, gate_up_options opts)
         : test_mul_mat_fusion(type, op, tokens, rows, k, opts.experts > 0, opts.experts, opts.used, opts.experts > 0,
-                              opts.bias, true, false, {1, 1}) {
+                              opts.bias, true, false, {1, 1}, opts.skip) {
         gate_up_only = true;
         scale = opts.scale;
         variant = opts.variant;
@@ -5137,6 +5139,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     for (int scale : {1, 2}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, GGML_GLU_OP_SWIGLU, 1, 64, 1024, {0, 1, false, scale}));
+    }
+    for (int n : {3, 4}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q6_K, GGML_GLU_OP_SWIGLU, n, 512, 2048, {16, 8, false, 0, variant::NORMAL, true}));
+        test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q6_K, 16, 8, 2048, 512, 0, n, 0, 0, true));
     }
     for (int n : {5, 8}) {
         test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 6, 64, 512, 0, n));

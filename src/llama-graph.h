@@ -1305,6 +1305,8 @@ struct llm_graph_context {
        llm_ffn_gate_type   type_gate,
                      int   il) const;
 
+    ggml_tensor * build_moe_sum(ggml_tensor * experts, ggml_tensor * weights, int il) const;
+
     // build MoE FFN without bias tensors
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
