@@ -6,6 +6,8 @@ This fork optimizes Vulkan on AMD RDNA3, speculative decoding and model loading.
 
 **Vulkan MoE cache lookup within the graph** ([Phase 15](#qwen4-benchmarks---phase-15)) needs `load-mode = none`. With the Q6 preset, MTP and a 16450-token prompt, generation went from 70.94 to **96.18 t/s (+35.6%)** with identical output.
 
+**Using MTP on Vulkan?** Keep the default replay settings for the two-token preset. If your verification batches often switch between sizes, see [when to enable graph variants](#vulkan-graph-variants-with-mtp).
+
 **Qwen4-35B-A3B UD-Q5_K_XL on RX 7900 XTX**. With MTP, a 32571-token prompt and 8192 MiB of MoE cache, parallel uploads increased prefill from 1369.62 to **1500.51 t/s (+9.6%)** and generation from 63.76 to **66.60 t/s (+4.5%)**. See the [Phase 5 results](#qwen4-benchmarks---phase-5) and earlier benchmarks for the [indexer](#qwen4-benchmarks---phase-3) and [batched uploads](#qwen4-benchmarks---phase-4).
 
 ### Test setup
@@ -39,6 +41,7 @@ Set these variables in the shell that starts `llama-server`. Restart the server 
 | `GGML_VK_DISABLE_FA_DECODE_VEC` | Unset (automatic kernel selection) | Set to `1` to benchmark without the RDNA3 split-KV decode kernel. Any value, including `0`, disables it. Run `unset GGML_VK_DISABLE_FA_DECODE_VEC` to restore automatic selection. |
 | `GGML_VK_INDEXER_TOPK` | Enabled on compatible RDNA3 devices | Set to `0` to run the range-masked indexer and Top-K separately. This switch is independent of the adaptive MoE cache. |
 | `GGML_VK_Q6_K_MOE` | Enabled on compatible RDNA3 devices | Set to `0` to use the generic Q6_K expert matrix-vector shader. |
+| `GGML_VK_GRAPH_VARIANTS` | Disabled on all GPUs | Only `1` enables up to eight Vulkan command buffer captures per first node for [recurring MTP batch shapes](#vulkan-graph-variants-with-mtp). All other values keep one capture per first node. The backend limit stays at 256 graphs. |
 | `GGML_VK_TOP_K_ROWS_FUSION` | Enabled on compatible RDNA3 devices | Set to `0` to build the Top-K Rows index list and F16 attention mask separately. |
 | `LLAMA_MOE_CACHE_VK_STAGING` | Enabled when supported | Set to `0` to disable the Vulkan MoE upload buffer. Unset it and restart the server to restore automatic selection. |
 | `LLAMA_MOE_CACHE_VK_PIPELINE` | Enabled when Vulkan MoE staging is active | Set to `0` to use Phase 4 staging without the parallel upload queue. Disabling `LLAMA_MOE_CACHE_VK_STAGING` also disables the queue. |
@@ -57,6 +60,42 @@ LLAMA_QWEN4_SPLIT_KPOOL=0 ./build/bin/llama-server --models-preset ../llama-cpp-
 ```
 
 Keep separate `--slot-save-path` directories for standard and compact slots. If you exported the variable, run `unset LLAMA_QWEN4_SPLIT_KPOOL` and restart the server to restore the default.
+
+### Vulkan graph variants with MTP
+
+**For the two-token preset, leave `GGML_VK_GRAPH_VARIANTS` unset.** Vulkan still replays command buffers by default. With `p_min=0`, verification batches usually had the same size, so extra captures used more memory without a consistent speedup. Two draft tokens with variants off gave the highest generation speed in this test.
+
+**Try variants if your workload repeatedly switches between batch sizes and CPU overhead matters.** With greedy drafting, a probability threshold can stop a draft early. When a previous batch size returns, Vulkan can replay its saved commands and spare the CPU the work of recording them again. This example enables variants for one server launch.
+
+```sh
+GGML_VK_GRAPH_VARIANTS=1 ./build/bin/llama-server --models-preset ../llama-cpp-models-presets.ini
+```
+
+The switch leaves your MTP settings unchanged. We measured a benefit on the RX 7900 XTX with these draft options.
+
+```sh
+--spec-type draft-mtp --spec-draft-sampling greedy --spec-draft-n-max 3 --spec-draft-p-min 0.5
+```
+
+For an INI preset, replace the corresponding lines in the model section. Remove the old `draft-p-min` alias if present.
+
+```ini
+spec-type = draft-mtp
+spec-draft-sampling = greedy
+spec-draft-n-max = 3
+spec-draft-p-min = 0.5
+```
+
+To compare on your own prompts, restart the server with the same draft settings and omit the `GGML_VK_GRAPH_VARIANTS=1` prefix. If you exported the variable, run `unset GGML_VK_GRAPH_VARIANTS` first. Discard the first request in each run and compare median generation speed. Leave `GGML_VK_DISABLE_GRAPH_REPLAY` and `GGML_VK_PERF_LOGGER` unset because both can prevent replay.
+
+| Max draft tokens | Minimum probability | Variants off | Variants on | Change |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 0 | 122.43 t/s | 121.69 t/s | -0.6% |
+| 3 | 0.5 | 107.70 t/s | 112.21 t/s | +4.2% |
+
+With three draft tokens and `p_min=0.5`, enabling variants increased generation speed by 4.2% and reduced CPU time per request by 16% (625 to 525 ms) at a cost of about 53 MiB more resident RAM. Switching from two to three draft tokens solely to use variants would have reduced throughput on this prompt.
+
+These are medians of 12 warm requests per setting on Qwen4-35B-A3B UD-Q6_K_XL, RX 7900 XTX, Ryzen 7 5800X3D, 8192 tokens of context and 8192 MiB of MoE cache. The test used a short Python prompt, 96 generated tokens, temperature 0 and greedy drafting. The [Phase 15 preset](#qwen4-benchmarks---phase-15) uses probabilistic drafting and a longer context.
 
 ### Requirements for the split-KV decode and quantized flip prefill kernels
 - Enable Flash Attention (`-fa on`) and use the same type for K and V (`-ctk` = `-ctv`).
@@ -466,6 +505,8 @@ done
 ```
 
 #### Qwen4 benchmarks - Phase 15
+
+This benchmark keeps the original two-token MTP preset. For current RDNA3 runs, see [Vulkan graph variants with MTP](#vulkan-graph-variants-with-mtp) to compare replay settings before changing the draft length.
 
 **MoE cache lookup within the graph on Vulkan.** Batches of up to eight tokens pick the cache slots, copy the missing experts and update the cache state on the GPU, with no round trip to the host per layer. Three shaders port the CUDA ops `ggml_internal_cache_assign`, `ggml_internal_cache_book` and `ggml_internal_cache_fill`. The fill shader reads the experts from the Vulkan host buffer over PCIe. The fills of a layer run next to the matmuls of the cached experts. Only the matmuls of the copied experts wait for them. The CPU share of the misses is not supported.
 
