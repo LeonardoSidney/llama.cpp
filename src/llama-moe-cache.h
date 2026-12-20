@@ -30,13 +30,14 @@ struct llama_moe_cache_lookup {
     // two passes: slots has -1 for the experts that are copied to the cache within the graph, slots_miss has their slots and -1 for the others
     // the first pass reads the cache while the experts are copied, the second pass follows the copies
     ggml_tensor * slots_miss = nullptr;
+    bool reduce_per_pass = false; // the device can fuse the weighted sum into each down projection
 
     // [n_expert_used, n_tokens] misses of a lookup within the graph that the cache computes from the host experts while the graph runs,
     // -1 for the other experts, or nullptr
     ggml_tensor * host_ids = nullptr;
 };
 
-// builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
+// builds the experts selected by mm_ids, with shape [n_embd, n_expert_used, n_tokens] or [n_embd, n_tokens] for reduce_per_pass
 // cur is the expert input and ids are the selected experts, for the biases and scales (see llm_graph_context::build_moe_ffn)
 using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data);
 
