@@ -1617,8 +1617,8 @@ struct ggml_backend_vk_context {
     vk_command_pool compute_cmd_pool;
     vk_command_pool transfer_cmd_pool;
 
-    // captured graphs, keyed by the graph's first node
-    std::unordered_map<const void *, std::unique_ptr<vk_cached_graph>> vk_graphs;
+    // Captures with the same first node may have different batch shapes.
+    std::unordered_multimap<const ggml_tensor *, std::unique_ptr<vk_cached_graph>> vk_graphs;
     uint64_t vk_graph_lookup_count = 0;
     vk_cached_graph * active_capture_graph = nullptr;
     // pools of dropped captures, freed after the next synchronize

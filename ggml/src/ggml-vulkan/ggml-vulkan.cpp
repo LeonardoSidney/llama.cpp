@@ -19212,19 +19212,42 @@ static bool ggml_vk_graph_reuse_enabled(ggml_backend_vk_context * ctx) {
 // Limits the cache when graphs keep appearing at new addresses. It must hold all graphs of one computation, or every lookup misses.
 // Each scheduler split is a graph, and with MoE experts on the CPU there is about one Vulkan split per layer.
 static constexpr size_t VK_MAX_CACHED_GRAPHS = 256;
+static constexpr size_t VK_MAX_GRAPH_VARIANTS = 8;
 
-static vk_cached_graph * ggml_vk_graph_get(ggml_backend_vk_context * ctx, const void * key) {
-    auto it = ctx->vk_graphs.find(key);
-    if (it == ctx->vk_graphs.end()) {
-        if (ctx->vk_graphs.size() >= VK_MAX_CACHED_GRAPHS) {
-            auto lru = std::min_element(ctx->vk_graphs.begin(), ctx->vk_graphs.end(), [](const auto & a, const auto & b) {
-                return a.second->last_use < b.second->last_use;
-            });
-            ggml_vk_graph_retire(ctx, lru->second.get());
-            ctx->vk_graphs.erase(lru);
+static vk_cached_graph * ggml_vk_graph_get(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph) {
+    static const bool variants = [] {
+        const char * value = getenv("GGML_VK_GRAPH_VARIANTS");
+        return value && strcmp(value, "1") == 0;
+    }();
+    const ggml_tensor * first = cgraph->nodes[0];
+    const ggml_tensor * last = cgraph->nodes[cgraph->n_nodes - 1];
+    auto & graphs = ctx->vk_graphs;
+    auto [begin, end] = graphs.equal_range(first);
+    size_t count = 0;
+    for (auto it = begin; it != end; ++it) {
+        vk_cached_graph * graph = it->second.get();
+        // Speculative decoding reuses node addresses across batches. Select a candidate from the saved tensors.
+        // ggml_vk_graph_update_required still validates the graph before replay.
+        const ggml_tensor & input = graph->node_props.front().node;
+        const ggml_tensor & output = graph->node_props.back().node;
+        if (!variants || (input.data == first->data && input.ne[1] == first->ne[1] &&
+                          input.ne[2] == first->ne[2] && output.ne[1] == last->ne[1])) {
+            graph->last_use = ++ctx->vk_graph_lookup_count;
+            return graph;
         }
-        it = ctx->vk_graphs.emplace(key, std::make_unique<vk_cached_graph>()).first;
+        ++count;
     }
+
+    // Evict within this node's variants first. All variants also count towards the global limit.
+    const bool local = count >= VK_MAX_GRAPH_VARIANTS;
+    if (local || graphs.size() >= VK_MAX_CACHED_GRAPHS) {
+        auto lru = std::min_element(local ? begin : graphs.begin(), local ? end : graphs.end(), [](const auto & a, const auto & b) {
+            return a.second->last_use < b.second->last_use;
+        });
+        ggml_vk_graph_retire(ctx, lru->second.get());
+        graphs.erase(lru);
+    }
+    auto it = graphs.emplace(first, std::make_unique<vk_cached_graph>());
     it->second->last_use = ++ctx->vk_graph_lookup_count;
     return it->second.get();
 }
@@ -19368,7 +19391,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     bool vk_graph_replay = false;
     bool vk_graph_capture = false;
     if (cgraph->n_nodes > 0 && ggml_vk_graph_reuse_enabled(ctx)) {
-        cached = ggml_vk_graph_get(ctx, cgraph->nodes[0]);
+        cached = ggml_vk_graph_get(ctx, cgraph);
         if (ggml_vk_graph_update_required(ctx, cgraph, cached)) {
             // a different graph: drop the old capture and allow capturing again
             ggml_vk_graph_retire(ctx, cached);

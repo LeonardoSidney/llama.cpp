@@ -5,6 +5,7 @@
 
 #include "../ggml/src/ggml-backend-impl.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -858,6 +859,47 @@ static bool test_mock() {
         test_mock_memset(false);
 }
 
+static bool test_graph_variants(ggml_backend_t backend, ggml_tensor * storage) {
+    // Rebuild each graph at the same addresses. Alternate batches through capture and replay, then exceed the variant limit.
+    std::vector<uint8_t> arena(ggml_tensor_overhead()*2 + ggml_graph_overhead() + 1024);
+    constexpr int width = 256;
+    std::vector<float> data(width*10);
+    const std::vector<int> batches = {1, 4, 1, 4, 1, 4, 2, 3, 5, 6, 7, 8, 4, 9, 4, 1, 1, 1, 1};
+    for (size_t run = 1; run <= batches.size(); ++run) {
+        const int rows = batches[run - 1];
+        ggml_context_ptr ctx(ggml_init({arena.size(), arena.data(), true}));
+        if (!ctx) {
+            return false;
+        }
+        ggml_tensor * view = ggml_view_2d(ctx.get(), storage, width, rows, width*sizeof(float), 0);
+        // Change only the scale at the end to check that a matching shape still requires validation.
+        const float scale = run == batches.size() ? 3.0f : 2.0f;
+        ggml_tensor * out = ggml_scale_inplace(ctx.get(), view, scale);
+        if (!ggml_backend_supports_op(backend, out)) {
+            return true;
+        }
+        if (ggml_backend_view_init(view) != GGML_STATUS_SUCCESS || ggml_backend_view_init(out) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        ggml_cgraph * graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, out);
+        std::fill(data.begin(), data.end(), float(run));
+        ggml_backend_tensor_set(storage, data.data(), 0, data.size()*sizeof(float));
+        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        ggml_backend_tensor_get(storage, data.data(), 0, data.size()*sizeof(float));
+        for (size_t i = 0; i < data.size(); ++i) {
+            const float expected = i < size_t(rows*width) ? scale*float(run) : float(run);
+            if (data[i] != expected) {
+                fprintf(stderr, "graph variants: rows=%d run=%zu index=%zu got=%g expected=%g\n", rows, run, i, data[i], expected);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool test_async_copy(ggml_backend_dev_t dev) {
     ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
     if (!backend) {
@@ -915,7 +957,7 @@ static bool test_async_copy(ggml_backend_dev_t dev) {
             }
         }
     }
-    return true;
+    return test_graph_variants(backend.get(), dst);
 }
 
 int main() {
