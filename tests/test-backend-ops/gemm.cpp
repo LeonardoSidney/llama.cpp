@@ -1098,6 +1098,11 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 9, 8, true,  512, n, 2048));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 9, 8, false, 2048, n, 512));
     }
+    // more than 8 tokens on the mat-vec path, for a low density of selected experts
+    for (int64_t n : {9, 16}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 64, 8, true,  2048, n, 512));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K, GGML_TYPE_F32, 64, 8, false, 2048, n, 512));
+    }
 
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F8_E4M3}) {
         for (int64_t n : {1, 9}) {
@@ -2067,7 +2072,7 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
 
     // MoE expert projections at decode sizes, 256 experts, 8 used: gate/up [2048 -> 512] and down [512 -> 2048]
-    for (int n : {1, 2, 4, 8}) {
+    for (int n : {1, 2, 4, 8, 16, 32, 64}) {
         for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
             test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));
             test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));

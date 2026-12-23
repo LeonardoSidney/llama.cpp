@@ -2137,17 +2137,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {4, 1}, 1024, 5, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 
     for (ggml_type kv_type : { GGML_TYPE_Q5_1, GGML_TYPE_Q8_0 }) {
-        for (int64_t kv : { 113, 1024, 4097, 70001 }) {
+        for (int64_t kv : { 113, 4096, 4097, 70001 }) {
             for (int64_t nb : { 1, 2, 3, 5, 8 }) {
                 test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}));
             }
         }
-        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 1024, 1, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type));
-        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 1024, 4, false, false, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}));
-        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 1024, 4, true, true, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}));
-        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 4097, 3, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 4096, 4, false, false, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 4096, 4, true, true, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8193, 3, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 8, {1, 1}, 4097, 8, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}));
-        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 1024, 3, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}, false));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 4096, 3, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}, false));
     }
 
     // dense-allocated (non-view) quant K/V at batch >= 64, in cache and native layouts
@@ -2463,7 +2463,7 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 131072, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 131072, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     for (ggml_type kv_type : { GGML_TYPE_Q5_1, GGML_TYPE_Q8_0 }) {
-        for (int64_t kv : { 512, 4096, 65536, 131072, 229376 }) {
+        for (int64_t kv : { 512, 1024, 2048, 4096, 65536, 131072, 229376 }) {
             for (int64_t nb : { 1, 2, 4, 8 }) {
                 test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, kv_type, kv_type, {0, 2, 1, 3}, false));
             }
@@ -2550,7 +2550,9 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 
     // lightning_indexer
     for (int bs : { 2, 3, 4 }) {
-        test_cases.emplace_back(new test_lightning_indexer(128, 4, 65536, bs, 1, 1, GGML_TYPE_F32));
+        for (int64_t kv : { 256, 2048, 16384, 65536 }) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, GGML_TYPE_F32));
+        }
     }
     for (int kv : { 256, 4096, 65536 }) {
         for (int bs : { 1, 512, 2048 }) {

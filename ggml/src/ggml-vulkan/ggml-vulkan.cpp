@@ -11586,7 +11586,7 @@ static uint32_t ggml_vk_flash_attn_decode_vec_word_bytes(ggml_type kv_type) {
 
 static bool ggml_vk_flash_attn_decode_vec_eligible(const ggml_backend_vk_context * ctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v,
                                                    const ggml_tensor * mask, const ggml_tensor * sinks, const ggml_tensor * dst) {
-    if (!ctx->device->fa_decode_vec_support || sinks != nullptr || dst->src[5] != nullptr) {
+    if (!ctx->device->fa_decode_vec_support || sinks != nullptr || dst->src[5] != nullptr || dst->src[6] != nullptr) {
         return false;
     }
     if (k->type != v->type || (k->type != GGML_TYPE_Q5_1 && k->type != GGML_TYPE_Q8_0) || q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
@@ -11612,7 +11612,8 @@ static bool ggml_vk_flash_attn_decode_vec_eligible(const ggml_backend_vk_context
     if (n_tokens < 1 || n_tokens > 8 || gqa * k->ne[2] != q->ne[2] || k->ne[2] != v->ne[2] || n_tokens * gqa > 64) {
         return false;
     }
-    if (k->ne[1] != v->ne[1] || k->ne[1] < 1) {
+    // the shared FA kernels are faster for a small K/V
+    if (k->ne[1] != v->ne[1] || k->ne[1] * k->ne[2] < 16384) {
         return false;
     }
 
@@ -14656,7 +14657,9 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
 
     vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, GGML_OP_LIGHTNING_INDEXER);
     uint32_t bt = 8;
-    if (ctx->device->architecture == vk_device_architecture::AMD_RDNA3 && dst->src[1]->type == GGML_TYPE_F32 && n_heads == 4 && n_tokens <= 4) {
+    if (ctx->device->architecture == vk_device_architecture::AMD_RDNA3 && dst->src[1]->type == GGML_TYPE_F32 && n_heads == 4 && n_tokens <= 4 &&
+        // the 8-token tile is faster for one query over few keys, but it cannot read gathered keys
+        (gather || n_tokens > 1 || n_kv >= 8192)) {
         const uint32_t i = n_tokens <= 1 ? 0 : n_tokens <= 2 ? 1 : 2;
         pipeline = ctx->device->pipeline_lightning_indexer_decode[gather != nullptr][i];
         bt = 1u << i;

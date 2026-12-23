@@ -138,7 +138,7 @@ After warmup, each run processed the same 32571-token prompt and generated 256 t
 
 ### Vulkan (RDNA3) - Flash Attention
 - **Quantized KV in 64-row coopmat1 flip prefill**: Dequantizes legacy quantized K/V (`q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`) to `f16` while staging tiles in LDS, with dedicated 8-value `q5_1` and packed-math `q8_0` decode paths (`pp2048 @ d32768`: 436 -> 571 t/s on RX 7900 XTX, Qwen3.5 27B Q4_K_M, `q5_1` KV). On RDNA3 this path also replaces upstream's separate dequant-to-`f16` pass (Qwen3.8 27B UD-Q4_K_XL, `q8_0` KV: `pp512 @ d32768` 540.75 -> 596.66 t/s, `@ d65536` 405.72 -> 471.40 t/s). After the rebase onto b13382, where upstream also converts `q5_1`, `q5_0`, `q4_1` and `iq4_nl` and uses a faster conversion shader, the flip path still measured `pp512 @ d32768` 605.4 vs 512.7-546.0 t/s for `q8_0` and 603.8 vs 510.7-546.9 t/s for `q5_1` (`-r 3`, two interleaved runs each).
-- **Split-KV decode FA kernel (`q5_1` and `q8_0`)**: Adds `flash_attn_decode_vec.comp` for head size 256 and up to 8 tokens using online softmax over 4 KV positions per step, `int8` Q `dot4` for K, `v_dot2_f32_f16` for V, packed `f16` V dequantization for `q8_0`, and token x GQA head row packing (disable with `GGML_VK_DISABLE_FA_DECODE_VEC=1`).
+- **Split-KV decode FA kernel (`q5_1` and `q8_0`)**: Adds `flash_attn_decode_vec.comp` for head size 256 and up to 8 tokens using online softmax over 4 KV positions per step, `int8` Q `dot4` for K, `v_dot2_f32_f16` for V, packed `f16` V dequantization for `q8_0`, and token x GQA head row packing (disable with `GGML_VK_DISABLE_FA_DECODE_VEC=1`). It only runs when KV length x KV heads is at least 16384 (e.g. 4096 cells with 4 KV heads): the shared upstream kernels are faster below that.
   - `q5_1` KV (Qwen3.8 27B UD-Q4_K_XL): `tg64 @ d65536` 30.76 -> 34.30 t/s, `tg32 @ d131072` 25.96 -> 31.24 t/s, `pp8 @ d65536` 79.97 -> 117.93 t/s.
   - `q8_0` KV (Qwen3.8 27B UD-Q4_K_XL): `tg64 @ d131072` 26.59 -> 30.09 t/s, `pp4 @ d131072` 46.12 -> 65.84 t/s.
 - **Packed softmax weights in the split-KV decode kernel**: Each lane packs its softmax weight with the one 8 lanes away as an `f16` pair once per step, so the P*V loop needs one broadcast per position pair and no per-row `f32` -> `f16` conversions. Speeds up the MTP / speculative verify batches (2-8 tokens) by 8-10% per FA call (`FLASH_ATTN_EXT` hsk 256, GQA 6, kv 131072, us per layer):
@@ -194,6 +194,8 @@ The same server binary ran with `LLAMA_MOE_CACHE_VK_PIPELINE=0` (off) and with t
 Output hashes matched within each MTP setting. All four MTP runs accepted 146 of 216 draft tokens and reported an 86.79% MoE cache hit rate for batches of up to eight tokens. Peak device VRAM showed no consistent reduction.
 
 #### Qwen4 benchmarks - Phase 6
+
+Upstream also has a MoE cache warmup, on by default (`LLAMA_MOE_CACHE_WARMUP=0` disables it): it fills the empty slots when the context is created. The adaptive warmup below is a separate, opt-in eviction policy, and both can be used together.
 
 **Adaptive MoE cache warmup** changes how the host ranks experts for eviction while each layer builds a history of reuse. It keeps the existing shared slots and VRAM budget. Each layer switches back to the standard policy after accumulating ten cache hits per expert on average (2560 total hits for a layer with 256 experts). This happens once per cache lifetime, across requests.
 
